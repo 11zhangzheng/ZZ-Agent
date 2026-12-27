@@ -18,7 +18,7 @@
 
 ## 提交改动
 
-1. 从最新的 `main` 创建分支；外部贡献者使用 Fork。本仓库里的分支只能以 `claude/`、`codex/` 或 `dependabot/` 开头，tag 只用于发布（`v1.2.3`）。Agent 在独立工作树里开发，主目录保留在 `main`。
+1. 默认在原工作区从最新的 `main` 创建并切换到开发分支，按 `XXX/日期-功能描述` 命名。XXX 使用类型（如 `feature`、`fix`、`refactor`、`docs`），日期用 YYYYMMDD，功能描述用小写英文和连字符，例如 `feature/20261226-job-search`。仅在需要并行开发时另建工作树。外部贡献者使用 Fork。自动依赖更新沿用 `dependabot/` 前缀，tag 只用于发布（`v1.2.3`）。
 2. 使用 Node.js 24 或更新版本，运行 `npm ci`。一次 PR 解决一个问题，同步更新受影响的中英文说明、示例和配置。
 3. 修 bug 先写能复现它的失败测试，测试文件开头说明防止什么失败。纯文档、模板或小范围可逆改动，不补照着实现抄的测试。
 4. 提交前运行 `npm run test:quick`、`npm run typecheck`、`npm run format:check`。改了 `kernel/`、`protocol/`、`sim/` 时用 `npm test`，它多跑完整模拟和穷举。涉及日志、到期表或并发时，再运行 `npm run test:nightly`。Windows 原生检查用 `npm run test:windows`。各平台的 CI 与安装冒烟检查见 [检查范围](scripts/ci-scope.sh) 与 [check.yml](.github/workflows/check.yml)。
