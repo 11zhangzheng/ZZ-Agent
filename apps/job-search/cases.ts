@@ -64,7 +64,22 @@ type Job = Post & {
   lastMail: number;
 };
 export type Incoming = { id: string; job: string; kind: string; at: number; time: string; note: string };
+export type SourceCheck = {
+  name: string;
+  identity: string;
+  at: number;
+  success?: number;
+  trigger: string;
+  status: string;
+  count?: number;
+};
 export type State = {
+  // Optional extensions keep the original SQLite JSON ledger readable in both directions.
+  leads?: { id: string; url: string; created: number }[];
+  decisions?: Record<string, { version: string; until?: number; result?: string; at: number }>;
+  checks?: Record<string, SourceCheck>;
+  scanId?: string;
+
   profile: Profile;
   jobs: Job[];
   end: number;

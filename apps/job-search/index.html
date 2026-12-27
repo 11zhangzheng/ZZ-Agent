@@ -8,8 +8,31 @@
     <script src="/ui.js" defer></script>
   </head>
   <body>
-    <header><b>ZZ / 求职工作台</b><span id="mode"></span><button data-op="read">刷新进度</button></header>
-    <main id="app">正在打开本机台账…</main>
-    <dialog><form></form></dialog>
+    <aside>
+      <div class="brand">
+        <svg viewBox="0 0 36 30" fill="currentColor" aria-hidden="true">
+          <path d="M2 2H35L21 23H34L33 28H1L15 7H1ZM21.5 7 10.7 23H15L25.8 7Z" fill-rule="evenodd" /></svg
+        >ZZ-Agent
+      </div>
+      <nav id="nav" aria-label="工作区"></nav>
+      <button id="settings" data-op="settings">设置</button>
+    </aside>
+    <main>
+      <div id="scroll">
+        <div id="connection" class="warn" hidden><span></span> <button data-op="refresh">刷新记录</button></div>
+        <div id="app">正在打开本机台账…</div>
+      </div>
+      <form id="composer">
+        <input
+          id="task"
+          aria-label="交给助手的事情或岗位链接"
+          autocomplete="off"
+          maxlength="4000"
+          placeholder="粘贴岗位链接，或写下任务草稿…"
+        /><button aria-label="预览"></button>
+      </form>
+    </main>
+    <dialog aria-labelledby="modal-title"><form></form></dialog>
+    <div id="toast" role="status"></div>
   </body>
 </html>

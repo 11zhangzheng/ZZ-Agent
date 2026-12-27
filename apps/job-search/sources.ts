@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { type State, digest } from "./cases.ts";
 import { prepare } from "./coach.ts";
 import { readFolder, suggest } from "./mailbox.ts";
 import { readFileSync, existsSync } from "node:fs";
@@ -49,23 +51,87 @@ export async function readFeed(feed: Feed, request = fetch) {
   check(jobs.length, "没有可验证的结构化岗位");
   return jobs;
 }
-export async function scan(db: Ledger, dir: string, request = fetch, now = Date.now()) {
-  const base = db.read();
-  if (base.mode !== "运行中") return [];
-  const active = () => {
-    const s = db.read();
-    return s.mode === "运行中" && base.end === s.end;
-  };
+type Source = { name: string; identity: string; feed?: Feed; folder?: string; invalid?: boolean };
+export function configured(dir: string) {
+  const result: Source[] = [];
   const file = join(dir, "feeds.json");
   if (existsSync(file)) {
-    const feeds: Feed[] = JSON.parse(readFileSync(file, "utf8"));
-    for (const feed of feeds) {
-      if (!active()) return [];
-      const key = "岗位 · " + str(feed.name);
-      try {
+    try {
+      const feeds: Feed[] = JSON.parse(readFileSync(file, "utf8"));
+      check(Array.isArray(feeds));
+      const names = new Set<string>();
+      const parsed = feeds.map((feed) => {
+        const name = str(feed.name);
+        check(name && !names.has(name) && str(feed.url, 2000));
+        names.add(name);
+        return { name: "岗位 · " + name, identity: digest(JSON.stringify(feed)), feed };
+      });
+      result.push(...parsed);
+    } catch {
+      result.push({ name: "岗位来源配置", identity: "feeds", invalid: true });
+    }
+  }
+  const mailbox = join(dir, "mailbox.json");
+  if (existsSync(mailbox)) {
+    try {
+      const config = JSON.parse(readFileSync(mailbox, "utf8"));
+      const folder = str(config.folder);
+      check(config.readSubjects === true && folder);
+      result.push({ name: "求职邮件", identity: digest(folder), folder });
+    } catch {
+      result.push({ name: "求职邮件", identity: "mailbox", invalid: true });
+    }
+  }
+  if (existsSync(join(dir, "inbox.json"))) result.push({ name: "邮件快照", identity: "snapshot" });
+  return result;
+}
+export function health(s: State, sources: Source[], now: number) {
+  return sources.map(({ name, identity, invalid }) => {
+    const item = s.checks?.[name];
+    if (invalid || !item || item.identity !== identity)
+      return { name, status: invalid ? "配置异常" : "尚未核实", at: 0 };
+    // No active scheduler is inferred from a local rules file. 30 min cadence + 10 min grace.
+    const status =
+      item.status === "正常" && now - item.at > 40 * 60000
+        ? "记录已过期"
+        : item.status === "检查中" && now - item.at > 5 * 60000
+          ? "检查中断"
+          : item.status;
+    return { name, status, at: item.at, success: item.success, trigger: item.trigger, count: item.count };
+  });
+}
+export async function scan(db: Ledger, dir: string, request = fetch, now = Date.now(), trigger = "手动检查") {
+  const base = db.read();
+  if (base.mode !== "运行中") return [];
+  const sources = configured(dir),
+    run = randomUUID();
+  const valid = (s: State) => s.mode === "运行中" && base.end === s.end && s.scanId === run;
+  const active = () => valid(db.read());
+  db.change((s) => {
+    if (s.mode !== "运行中" || base.end !== s.end) return;
+    s.scanId = run;
+    const old = s.checks;
+    s.checks = {};
+    for (const { name, identity } of sources) {
+      const prev = old?.[name];
+      s.checks[name] = {
+        name,
+        identity,
+        trigger,
+        at: now,
+        status: "检查中",
+        success: prev?.identity === identity ? prev.success : undefined,
+      };
+    }
+  });
+  for (const { name, feed, folder, invalid } of sources) {
+    if (!active()) return [];
+    try {
+      check(!invalid);
+      let apply: (s: State) => number;
+      if (feed) {
         const data = await readFeed(feed, request);
-        db.change((s) => {
-          if (s.mode !== "运行中" || s.end !== base.end) return;
+        apply = (s) => {
           for (const { closed, ...p } of data) {
             if (
               now >= s.end &&
@@ -78,66 +144,59 @@ export async function scan(db: Ledger, dir: string, request = fetch, now = Date.
               log(j, now, "来源明确停招");
             }
           }
-          s.reports[key] = new Date(now).toISOString() + " · 读取 " + data.length;
-        });
-      } catch {
-        db.change((s) => {
-          s.reports[key] = "检查失败，覆盖不完整。上次记录 " + (s.reports[key] ?? "无").slice(-60);
-        });
-      }
-    }
-  }
-  const mailbox = join(dir, "mailbox.json");
-  if (existsSync(mailbox) && active()) {
-    try {
-      const config = JSON.parse(readFileSync(mailbox, "utf8"));
-      const folder = str(config.folder);
-      check(config.readSubjects === true);
-      const since = base.cursor?.folder === folder ? base.cursor.until : now - 24 * hour;
-      if (since < now) {
+          return data.length;
+        };
+      } else if (folder) {
+        const since = base.cursor?.folder === folder ? base.cursor.until : now - 24 * hour;
+        check(since < now);
         const items = await readFolder(folder, since, now);
-        db.change((s) => {
-          if (s.mode !== "运行中" || s.end !== base.end) return;
+        apply = (s) => {
           suggest(s, items, now);
-          s.cursor = { folder, until: Math.max(now, s.cursor?.folder === folder ? s.cursor.until : 0) };
-          s.reports["求职邮件"] = new Date(now).toISOString() + " · 标题检查完成，等待本人核实";
-        });
+          s.cursor = { folder, until: now };
+          return items.length;
+        };
+      } else {
+        const doc = JSON.parse(readFileSync(join(dir, "inbox.json"), "utf8"));
+        check(doc.complete === true && Array.isArray(doc.messages) && !doc.next);
+        apply = (s) => {
+          for (const m of doc.messages)
+            mail(
+              s,
+              {
+                id: str(m.id),
+                job: str(m.job),
+                at: Date.parse(m.at),
+                kind: str(m.kind),
+                time: str(m.time),
+                note: str(m.note, 2000),
+              },
+              now,
+            );
+          return doc.messages.length;
+        };
       }
-    } catch {
       db.change((s) => {
-        s.reports["求职邮件"] = "检查失败，检查授权、专用文件夹和读取范围";
+        if (!valid(s)) return;
+        const count = apply(s);
+        Object.assign(s.checks![name], { status: "正常", success: now, count });
+        s.reports[name] = new Date(now).toISOString() + " · 读取 " + count + (folder ? " 条标题，待本人核实" : "");
+      });
+    } catch (error) {
+      db.change((s) => {
+        if (!valid(s)) return;
+        const status = invalid
+          ? "配置异常"
+          : error instanceof Error && error.name === "TimeoutError"
+            ? "读取超时"
+            : "读取失败或内容不完整";
+        s.checks![name].status = status;
+        s.reports[name] = "检查失败，" + status;
       });
     }
   }
-  const inbox = join(dir, "inbox.json");
-  if (existsSync(inbox) && active())
-    try {
-      const doc = JSON.parse(readFileSync(inbox, "utf8"));
-      check(doc.complete === true && Array.isArray(doc.messages) && !doc.next);
-      db.change((s) => {
-        for (const m of doc.messages) {
-          mail(
-            s,
-            {
-              id: str(m.id),
-              job: str(m.job),
-              at: Date.parse(m.at),
-              kind: str(m.kind),
-              time: str(m.time),
-              note: str(m.note, 2000),
-            },
-            now,
-          );
-        }
-        s.reports["邮件快照"] = new Date(now).toISOString() + " · 本地导入";
-      });
-    } catch {
-      db.change((s) => {
-        s.reports["邮件快照"] = "检查失败，检查文件和分页";
-      });
-    }
   if (!active()) return [];
   await prepare(db, dir, now);
+  if (!active()) return [];
   const s = db.read(),
     items = reminders(s, now);
   for (const j of s.jobs)
@@ -150,6 +209,7 @@ export async function scan(db: Ledger, dir: string, request = fetch, now = Date.
       items.push({ id: j.id + "-" + j.rev, label: "岗位待审", job: j.id });
   for (const m of s.inbox) items.push({ id: "mail-" + m.id, label: "待核对邮件", job: "" });
   for (const [k, v] of Object.entries(s.reports))
-    if (v.includes("失败")) items.push({ id: k + Math.floor(now / (24 * hour)), label: "来源异常", job: "" });
+    if ((s.checks?.[k] || k === "本地模型") && v.includes("失败"))
+      items.push({ id: k + Math.floor(now / (24 * hour)), label: "来源异常", job: "" });
   return items.filter((r) => !s.notified.includes(r.id));
 }

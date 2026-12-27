@@ -24,7 +24,8 @@ import {
   canSend,
 } from "./cases.ts";
 import { dispatch, send, subject } from "./dispatch.ts";
-import { scan } from "./sources.ts";
+import { today, saveLink, completeLink, decide } from "./today.ts";
+import { configured, health, scan } from "./sources.ts";
 
 process.umask(0o077);
 const demo = process.argv.includes("--demo");
@@ -46,6 +47,10 @@ if (demo)
       months: 6,
       pdf: Buffer.from("%PDF-1.4 simulated").toString("base64"),
     });
+    s.checks = {};
+    for (const name of ["企业官网 A", "企业官网 B", "实习专栏", "校招页"]) {
+      s.checks[name] = { identity: name, name, at: t, success: t, trigger: "演练", status: "正常", count: 2 };
+    }
     for (let i = 0; i < 10; i++) {
       const j = collect(
         s,
@@ -65,17 +70,38 @@ if (demo)
           jd: "维护智能体工具调用，分析执行轨迹并编写评测用例。仅用于本地演练。",
           email: i % 2 ? "" : "intern@example.invalid",
           url: "https://example.invalid/" + i,
-          deadline: new Date(t + (i + 1) * 6 * hour).toISOString(),
+          deadline: new Date(t + (i + 2) * 6 * hour).toISOString(),
         }),
         t,
       );
-      if (i === 2 || i === 3) update(j, "收件", "模拟回执", "", t - 7 * 24 * hour);
+      if (i === 2 || i === 3) update(j, "收件", "模拟回执", "", t);
+      if (i >= 4 && i !== 6 && i !== 8) {
+        j.deadline = "";
+        update(j, "已沟通", "本人跟进", "", t);
+      }
       if (i === 3) {
         update(j, "邀约", "视频面试", new Date(t + 2 * hour).toISOString(), t);
         update(j, "确认参加", "", "", t);
       }
     }
   });
+function homepage(result: unknown) {
+  const s = db.read(),
+    now = Date.now();
+  const sources = demo ? Object.values(s.checks ?? {}) : configured(dir);
+  return {
+    revision: s.revision,
+    now,
+    mode: s.mode,
+    end: s.end,
+    demo,
+    live,
+    result,
+    ...today(s, now),
+    sources: health(s, sources, now),
+    leads: (s.leads ?? []).map((l) => ({ id: l.id, host: new URL(l.url).hostname, created: l.created })),
+  };
+}
 function view() {
   const s = db.read(),
     now = Date.now();
@@ -97,7 +123,7 @@ function view() {
 async function action(x: Record<string, unknown>) {
   const now = Date.now(),
     op = x.op;
-  if (op === "read") return;
+  if (op === "read" || op === "today") return;
   if (op === "scan") {
     check(!demo && db.read().mode === "运行中", "请先启用目标");
     await scan(db, dir);
@@ -108,9 +134,28 @@ async function action(x: Record<string, unknown>) {
     dispatch(db, str(x.id), str(x.key), demo ? () => {} : send);
     return;
   }
-  db.change((s) => {
+  return db.change((s) => {
     check(s.revision === x.revision, "记录已变化，请刷新重看");
+    if (op === "saveLink") return saveLink(s, x.text, now);
+    if (op === "completeLink") return completeLink(s, x, now);
+    if (op === "defer" || op === "restore" || op === "review") return decide(s, x, now);
+    if (op === "demoHealth") {
+      check(demo);
+      for (const item of Object.values(s.checks!)) {
+        item.at = now;
+        if (item.name === "校招页" && x.fail === true) {
+          item.status = "读取超时";
+          delete item.count;
+        } else {
+          item.status = "正常";
+          item.success = now;
+          item.count = 2;
+        }
+      }
+      return;
+    }
     if (op === "mode") {
+      delete s.scanId;
       const mode = str(x.mode);
       check(["运行中", "暂停", "停止"].includes(mode));
       if (mode === "运行中" && (!s.end || s.mode === "停止")) s.end = month(now);
@@ -169,7 +214,7 @@ async function action(x: Record<string, unknown>) {
 }
 if (process.argv.includes("--tick")) {
   check(!demo);
-  const events = await scan(db, dir);
+  const events = await scan(db, dir, fetch, Date.now(), "周期入口");
   if (!events.length) console.log("没事可做：暂无新的待办");
   else {
     const id = digest(JSON.stringify(events.map((e) => e.id))).slice(0, 20);
@@ -224,9 +269,10 @@ if (process.argv.includes("--tick")) {
         check(size < 8000000);
         chunks.push(chunk);
       }
-      await action(JSON.parse(Buffer.concat(chunks).toString()));
+      const input = JSON.parse(Buffer.concat(chunks).toString());
+      const result = await action(input);
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify(view()));
+      res.end(JSON.stringify(input.op === "today" || input.home === true ? homepage(result) : { ...view(), result }));
     } catch (e) {
       res.statusCode = 400;
       res.end(
