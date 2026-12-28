@@ -1,4 +1,10 @@
-# Agent Autoloop
+# 小诺
+
+**每一份托付，都有回应。**
+
+小诺 is a conversation-first personal AI assistant that acts on requests and follows up. Run `node apps/job-search/main.ts --open` with Node.js 24+ and connect a Chat Completions provider in Settings. The conversation view supports multi-turn chat and at most one model-selected listing lookup per turn. Confirming a watch authorizes local rechecks of that listing independently of the broader job search. Background checks require a separately running Autoloop worker. See [ZZ-005 setup and verification (Chinese)](docs/ZZ-005.md).
+
+## Agent Autoloop
 
 **Let your command-line agents pick up work and follow it through in the background — staying quiet when they can handle it, and sending you a card only when a decision is yours to make.**
 

@@ -1,3 +1,4 @@
+import { assistant, assistantOps } from "./assistant.ts";
 import { cloudProvider, credential, endpointURL, listModels, validateStep } from "./model.ts";
 import { createTask, command, runTask, pauseTasks, tickTasks, attachTask } from "./loop.ts";
 import { runtime, rehearsal, demoURL, approvedSource, inspectListing } from "./tools.ts";
@@ -89,12 +90,14 @@ if (demo)
     }
   });
 const rt = runtime(dir, demo);
+const assist = assistant(db, rt);
 let testing = false;
 let connection: { endpoint: string; apiKey: string; model: string } | undefined;
 const previews = new Map<string, { at: number; row: Awaited<ReturnType<typeof inspectListing>> }>();
 function loopInfo(s: ReturnType<Ledger["read"]>) {
   return {
     chat: rt.provider?.chat?.info,
+    lastTick: s.lastTick,
     endpoint: connection?.endpoint ?? "",
     selectedModel: connection?.model ?? "",
     model: rt.provider?.id ?? "",
@@ -103,6 +106,15 @@ function loopInfo(s: ReturnType<Ledger["read"]>) {
     tasks: (s.tasks ?? []).map((t) => ({
       id: t.id,
       version: t.version,
+      watch: t.watch && {
+        conversationId: t.watch.conversationId,
+        needsReview: t.watch.needsReview,
+        configured: t.watch.configured,
+        confirmedAt: t.watch.confirmedAt,
+        events: t.watch.events,
+        url: t.url,
+        code: t.approved?.code,
+      },
       phase: t.phase,
       reason: t.reason,
       question: t.question,
@@ -172,6 +184,10 @@ async function action(x: Record<string, unknown>) {
   const now = Date.now(),
     op = x.op;
   if (op === "read" || op === "today") return;
+  if (assistantOps.includes(String(op))) {
+    check(!demo, "离线演练不连接模型");
+    return assist(x);
+  }
   if (op === "chat") {
     const chat = rt.provider?.chat;
     check(!demo && !rt.disabled && chat, "请先在设置中连接云端模型");
@@ -252,6 +268,7 @@ async function action(x: Record<string, unknown>) {
       if (op === "createLoop") {
         check(s.mode !== "暂停" && s.mode !== "停止", "请先恢复目标");
         const created = createTask(s, x, now);
+        check(!s.tasks!.find((t) => t.id === created.task)?.watch, "同一岗位已有独立跟进，请从任务中查看");
         if (x.preview) {
           const token = str(x.preview),
             item = previews.get(token);
@@ -324,7 +341,9 @@ async function action(x: Record<string, unknown>) {
     if (op === "mode") {
       delete s.scanId;
       const mode = str(x.mode);
-      check(["运行中", "暂停", "停止"].includes(mode));
+      check(["运行中", "暂停", "停止"].includes(mode) || (s.mode === "停止" && mode === "未启用"));
+      if (mode === "停止") s.stopGeneration = (s.stopGeneration ?? 0) + 1;
+      if (mode === "未启用") s.end = 0;
       if (mode === "运行中" && (!s.end || s.mode === "停止")) s.end = month(now);
       s.mode = mode;
       if (mode !== "运行中") pauseTasks(s);
@@ -382,11 +401,34 @@ async function action(x: Record<string, unknown>) {
 }
 if (process.argv.includes("--tick")) {
   check(!demo);
-  const events = await scan(db, dir, fetch, Date.now(), "周期入口");
-  await tickTasks(db, rt);
-  const current = db.read();
+
+  const events = db.read().mode === "运行中" ? await scan(db, dir, fetch, Date.now(), "周期入口") : [];
+  try {
+    await tickTasks(db, rt);
+  } catch (error) {
+    db.change((s) => {
+      s.lastTick = { at: Date.now(), disabled: !!rt.disabled, failed: true };
+    });
+    throw error;
+  }
+  // Reserve each watch notice once even when two workers finish together. An undelivered
+  // desktop notice never clears the durable in-app event.
+  const current = db.change((s) => {
+    s.lastTick = { at: Date.now(), disabled: !!rt.disabled, failed: false };
+    if (s.mode !== "停止" && !rt.disabled)
+      for (const t of s.tasks ?? []) {
+        if (!t.watch || t.phase === "cancelled" || t.phase === "paused") continue;
+        for (const e of t.watch.events) {
+          if (e.seen || s.notified.includes(e.id)) continue;
+          events.push({ id: e.id, job: "", label: "单岗跟进有新动态" });
+          s.notified.push(e.id);
+        }
+      }
+    return s;
+  });
   if (current.mode === "运行中")
     for (const t of current.tasks ?? []) {
+      if (t.watch) continue;
       const id = "loop-" + t.id + "-" + t.version;
       if ((t.phase === "waiting" || t.phase === "blocked") && !current.notified.includes(id))
         events.push({ id, job: "", label: "岗位核查待处理" });
@@ -401,14 +443,14 @@ if (process.argv.includes("--tick")) {
             {
               key: "jobs-" + id,
               title: "求职跟进",
-              text: [...new Set(events.map((e) => e.label))].join("、") + "，请打开本地工作台核实。",
+              text: [...new Set(events.map((e) => e.label))].join("、") + "，请打开本机的「小诺」核实。",
             },
           ],
         }) +
         "\n\`\`\`",
     );
     db.change((s) => {
-      s.notified.push(...events.map((r) => r.id));
+      s.notified.push(...events.map((r) => r.id).filter((id) => !s.notified.includes(id)));
     });
   }
 } else {
@@ -423,11 +465,16 @@ if (process.argv.includes("--tick")) {
     res.setHeader("Referrer-Policy", "no-referrer");
     try {
       check(origin === "http://" + req.headers.host);
-      if (req.method === "GET" && ["/", "/ui.js", "/ui.css"].includes(req.url!)) {
+      if (req.method === "GET" && ["/", "/ui.js", "/conversation.js", "/ui.css"].includes(req.url!)) {
         const name = req.url === "/" ? "index.html" : req.url!.slice(1);
         res.setHeader(
           "Content-Type",
-          { "index.html": "text/html", "ui.js": "text/javascript", "ui.css": "text/css" }[name] + "; charset=utf-8",
+          {
+            "index.html": "text/html",
+            "ui.js": "text/javascript",
+            "conversation.js": "text/javascript",
+            "ui.css": "text/css",
+          }[name] + "; charset=utf-8",
         );
         res.end(readFileSync(join(import.meta.dirname, name)));
         return;
@@ -448,7 +495,13 @@ if (process.argv.includes("--tick")) {
       const input = JSON.parse(Buffer.concat(chunks).toString());
       const result = await action(input);
       res.setHeader("Content-Type", "application/json");
-      if (input.op === "chat" || input.op === "models" || input.op === "inspectListing" || input.op === "trialLoop") {
+      if (
+        assistantOps.includes(input.op) ||
+        input.op === "chat" ||
+        input.op === "models" ||
+        input.op === "inspectListing" ||
+        input.op === "trialLoop"
+      ) {
         res.end(JSON.stringify(result));
         return;
       }
@@ -469,7 +522,7 @@ if (process.argv.includes("--tick")) {
     const url = origin + "/#" + secret;
     if (process.argv.includes("--open") && process.platform === "darwin") {
       spawn("/usr/bin/open", [url]);
-      console.log("求职工作台已在默认浏览器打开。保持此窗口运行，按 Ctrl+C 结束。");
+      console.log("小诺已在默认浏览器打开。保持此窗口运行，按 Ctrl+C 结束。");
     } else console.log(url);
   });
 }

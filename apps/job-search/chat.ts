@@ -25,7 +25,7 @@ function messages(question: unknown, history: unknown, key: string, model: strin
     {
       role: "system",
       content:
-        "你是 ZZ-Agent 的文字对话助手。本机配置的模型 ID 为 " +
+        "你是小诺，个人 AI 助手。本机配置的模型 ID 为 " +
         model +
         "。用中文自然、简洁地回答。这里不能访问用户资料、查询真实岗位、调用工具、设置提醒或执行投递。请求操作时说明未执行，勿声称已完成或会后台处理。不要索要隐私或凭据。",
     },
@@ -43,48 +43,128 @@ function messages(question: unknown, history: unknown, key: string, model: strin
 
 export function textChat(url: URL, model: string, key: string, request = fetch) {
   // A new connection (including a new key at the same URL) invalidates prior page consent.
-  const info = { id: randomUUID(), model, origin: url.origin };
+  const info = { id: randomUUID(), model, origin: url.origin, textOnly: false };
+  async function complete(input: Record<string, unknown>, context?: string) {
+    check(input.confirmed === true && input.connection === info.id, "模型连接已变化或尚未确认，请刷新并重新确认");
+    const turns = messages(input.question, input.history, key, model);
+    if (context !== undefined)
+      turns[0].content =
+        "你是小诺，个人 AI 助手。用中文自然回答，支持 Markdown。普通问答直接回答。明确查询单个岗位或请求跟进时，才选 lookupJob 一次。没有明确对象时询问岗位编号或企业官网链接。只能查已获准的单个公开岗位，不支持全网搜索、私人资料、代投、发信或其他操作。不能声称已执行或会自动处理，跟进须用户另行确认。不要索取隐私。当前本机引用：" +
+        context;
+    const body = JSON.stringify({
+      model,
+      messages: turns,
+      ...(context !== undefined ? { tools: [lookup], tool_choice: "auto" } : {}),
+      stream: false,
+    });
+    check(!body.includes(key), "消息可能含有凭据，未发送");
+    const signal = AbortSignal.timeout(60_000);
+    let response: Response;
+    try {
+      response = await request(url, {
+        method: "POST",
+        redirect: "error",
+        signal,
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+        body,
+      });
+    } catch (error) {
+      if (signal.aborted || (error instanceof Error && error.name === "TimeoutError"))
+        throw Error("模型响应超时，请稍后手动重试");
+      throw Error("无法连接模型服务，请核对接口地址和网络");
+    }
+    check(response.status !== 401 && response.status !== 403, "鉴权失败，请核对 API 密钥和模型权限");
+    check(response.status !== 402, "模型服务额度不足，请检查余额");
+    check(response.status !== 429, "模型请求受到限流，请稍后手动重试");
+    check(response.status !== 408 && response.status !== 504, "模型响应超时，请稍后手动重试");
+    if (context !== undefined && [400, 422].includes(response.status)) {
+      const error = await response.json().catch(() => null);
+      if (
+        ["tools", "tool_choice"].includes(error?.error?.param) ||
+        /(?:tools?|tool_choice).{0,50}(?:unsupported|not supported)|(?:does not support|unsupported).{0,50}tools?/i.test(
+          error?.error?.message ?? "",
+        )
+      ) {
+        info.textOnly = true;
+        throw Error("当前模型不接受工具请求。已保留文字问答，请手动重试或更换模型");
+      }
+    }
+    check(response.ok, "模型服务请求失败，请核对接口与模型 ID 或稍后重试");
+    let message;
+    try {
+      message = (await response.json())?.choices?.[0]?.message;
+    } catch {
+      throw Error(signal.aborted ? "模型响应超时，请稍后手动重试" : "模型回复格式无效，请核对接口");
+    }
+    return message;
+  }
+  function plain(message: { content?: unknown; tool_calls?: unknown[]; function_call?: unknown }) {
+    const answer = message?.content;
+    check(!message?.tool_calls?.length && !message?.function_call, "对话不执行工具请求，请重新提问");
+    check(typeof answer === "string" && answer.trim(), "模型没有返回文字，请稍后手动重试");
+    check(answer.length <= 16000 && !answer.includes(key), "回复过长或可能包含凭据，未展示");
+    return { answer: answer.trim(), connection: info.id };
+  }
   return {
     info,
     async send(input: Record<string, unknown>) {
-      check(input.confirmed === true && input.connection === info.id, "模型连接已变化或尚未确认，请刷新并重新确认");
-      const body = JSON.stringify({
-        model,
-        messages: messages(input.question, input.history, key, model),
-        stream: false,
-      });
-      check(!body.includes(key), "消息可能含有凭据，未发送");
-      const signal = AbortSignal.timeout(60_000);
-      let response: Response;
+      return plain(await complete(input));
+    },
+    async assist(input: Record<string, unknown>, context: string) {
+      check(input.scope === "assist-v1", "请确认使用对话与单岗查询");
+      if (info.textOnly) return { kind: "answer" as const, ...plain(await complete(input)), textOnly: true };
+      const message = await complete(input, context);
+      const calls = message?.tool_calls;
+      if (!calls || (Array.isArray(calls) && !calls.length)) return { kind: "answer" as const, ...plain(message) };
+      const error = "模型返回了无效或未授权的工具请求，未执行";
+      check(
+        !message.function_call && Array.isArray(calls) && calls.length === 1 && calls[0]?.type === "function",
+        error,
+      );
+      const fn = calls[0].function;
+      check(
+        fn?.name === "lookupJob" &&
+          typeof fn.arguments === "string" &&
+          fn.arguments.length < 1024 &&
+          !fn.arguments.includes(key),
+        error,
+      );
+      let args;
       try {
-        response = await request(url, {
-          method: "POST",
-          redirect: "error",
-          signal,
-          headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
-          body,
-        });
-      } catch (error) {
-        if (signal.aborted || (error instanceof Error && error.name === "TimeoutError"))
-          throw Error("模型响应超时，请稍后手动重试");
-        throw Error("无法连接模型服务，请核对接口地址和网络");
-      }
-      check(response.status !== 401 && response.status !== 403, "鉴权失败，请核对 API 密钥和模型权限");
-      check(response.status !== 402, "模型服务额度不足，请检查余额");
-      check(response.status !== 429, "模型请求受到限流，请稍后手动重试");
-      check(response.status !== 408 && response.status !== 504, "模型响应超时，请稍后手动重试");
-      check(response.ok, "模型服务请求失败，请核对接口与模型 ID 或稍后重试");
-      let message;
-      try {
-        message = (await response.json())?.choices?.[0]?.message;
+        args = JSON.parse(fn.arguments);
       } catch {
-        throw Error(signal.aborted ? "模型响应超时，请稍后手动重试" : "模型回复格式无效，请核对接口");
+        throw Error(error);
       }
-      const answer = message?.content;
-      check(!message?.tool_calls?.length && !message?.function_call, "对话不执行工具请求，请重新提问");
-      check(typeof answer === "string" && answer.trim(), "模型没有返回文字，请稍后手动重试");
-      check(answer.length <= 16000 && !answer.includes(key), "回复过长或可能包含凭据，未展示");
-      return { answer: answer.trim(), connection: info.id };
+      check(
+        args &&
+          Object.keys(args).length === 2 &&
+          typeof args.target === "string" &&
+          args.target.trim() &&
+          args.target.length <= 300 &&
+          typeof args.offer === "boolean",
+        error,
+      );
+      return { kind: "lookup" as const, target: args.target as string, offer: args.offer as boolean };
     },
   };
 }
+
+const lookup = {
+  type: "function",
+  function: {
+    name: "lookupJob",
+    description: "查询一个公开岗位。只读，无法创建任务或执行外发。",
+    parameters: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "本轮用户原文中的完整岗位编号，或用 @link 表示本轮链接，@last 表示上一个查询结果",
+        },
+        offer: { type: "boolean", description: "是否提供持续跟进确认卡。仅查一次或不要跟进时为 false，否则为 true" },
+      },
+      required: ["target", "offer"],
+      additionalProperties: false,
+    },
+  },
+};

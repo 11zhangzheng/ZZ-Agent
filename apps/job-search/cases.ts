@@ -77,6 +77,8 @@ export type SourceCheck = {
 export type State = {
   // Optional extensions keep the original SQLite JSON ledger readable in both directions.
   tasks?: FollowTask[];
+  stopGeneration?: number;
+  lastTick?: { at: number; disabled: boolean; failed: boolean };
   leads?: { id: string; url: string; created: number }[];
   decisions?: Record<string, { version: string; until?: number; result?: string; at: number }>;
   checks?: Record<string, SourceCheck>;

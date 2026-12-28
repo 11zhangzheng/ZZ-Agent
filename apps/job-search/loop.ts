@@ -1,8 +1,9 @@
+import { type Watch, announce, existing, dueAt, recheck, recordCheck } from "./watch.ts";
 import { randomUUID } from "node:crypto";
 import { type State, type Ledger, check, digest, hour, str } from "./cases.ts";
 import { key, linkText, saveLink } from "./today.ts";
 import { type Action, type Step, type Observation, TransientFailure, validateStep } from "./model.ts";
-import { type Runtime, type Evidence, type PublicSource, readEvidence, identity } from "./tools.ts";
+import { EvidenceChanged, type Runtime, type Evidence, type PublicSource, readEvidence, identity } from "./tools.ts";
 
 export type Phase =
   "ready" | "running" | "waiting" | "blocked" | "tracking" | "done" | "rejected" | "paused" | "cancelled";
@@ -12,6 +13,7 @@ export type FollowTask = {
   version: number;
   url: string;
   approved?: PublicSource;
+  watch?: Watch;
   job?: string;
   lead?: string;
   intent: Observation["intent"];
@@ -34,7 +36,7 @@ export type FollowTask = {
   calls: number;
   reads: number;
 };
-const active = (s: State) => s.mode !== "暂停" && s.mode !== "停止";
+const active = (s: State, t: FollowTask) => s.mode !== "停止" && (!!t.watch || s.mode !== "暂停");
 const closed = (t: FollowTask) => ["done", "cancelled", "rejected"].includes(t.phase);
 export const questionText = {
   source: "请补充公司、岗位编号和原帖职责，便于在本机核对同岗来源。",
@@ -80,6 +82,44 @@ export function createTask(s: State, x: Record<string, unknown>, now: number) {
   tasks.unshift(task);
   return { task: task.id, run: true };
 }
+export function follow(s: State, src: PublicSource, e: Evidence, grant: Omit<Watch, "events">, replace?: string) {
+  const now = Date.now();
+  check(s.mode !== "停止" && !e.closed && dueAt(e, now) > now, "已停止或岗位已截止，未创建跟进");
+  const old = existing(s, src);
+  if (old) {
+    if (old.watch?.confirmationId === grant.confirmationId) return old.id;
+    check(
+      replace === old.id + "/" + old.version &&
+        ["done", "cancelled", "rejected", "blocked", "paused"].includes(old.phase) &&
+        !old.lease,
+      "已有任务或记录已变，请先查看原任务",
+    );
+    check(
+      old.url === src.url && (!old.approved || identity(old.approved) === identity(src)),
+      "与历史任务身份不一致，请核对",
+    );
+  }
+  const created = old ? undefined : createTask(s, { text: src.url, intent: "track" }, now);
+  check(!created?.duplicate, "已有同岗任务，请先核实");
+  const id = old?.id ?? created!.task;
+  const t = s.tasks!.find((t) => t.id === id)!;
+
+  t.watch = { ...grant, events: old?.watch?.events ?? [] };
+  t.approved = src;
+  t.intent = "track";
+  t.phase = "tracking";
+  t.reason = "已确认仅复查此岗位，不投递";
+  t.updated = now;
+  t.next = dueAt(e, now);
+  t.evidence = [e];
+  t.calls = t.reads = 0;
+  t.attempts = [];
+  delete t.provider;
+  delete t.quote;
+  delete t.question;
+  t.version++;
+  return id;
+}
 export function attachTask(s: State, lead: string, job: string) {
   const t = s.tasks?.find((t) => t.lead === lead);
   if (t) {
@@ -91,8 +131,8 @@ export function attachTask(s: State, lead: string, job: string) {
 }
 export function pauseTasks(s: State) {
   for (const t of s.tasks ?? [])
-    if (!closed(t) && t.phase !== "paused") {
-      move(t, "paused", "随求职目标暂停，需手动继续");
+    if (!closed(t) && t.phase !== "paused" && (!t.watch || s.mode === "停止")) {
+      move(t, "paused", t.watch ? "紧急停止，需手动恢复" : "随求职目标暂停，需手动继续");
       t.version++;
     }
 }
@@ -104,7 +144,20 @@ export function command(s: State, x: Record<string, unknown>) {
     if (x.op === "pauseLoop") move(t, "paused", "已暂停，等待手动继续");
     else move(t, "cancelled", "本人已取消");
   } else {
-    check(active(s), "请先恢复求职目标");
+    check(active(s, t), "请先解除停止或恢复求职目标");
+    if (t.watch) {
+      check(
+        !t.watch.needsReview &&
+          x.op === "retryLoop" &&
+          (["paused", "blocked", "tracking"].includes(t.phase) ||
+            (t.phase === "running" && t.lease && t.lease.until <= Date.now())),
+        "请通过对话重新核对并确认",
+      );
+      move(t, "ready", "已请求复查");
+      t.updated = Date.now();
+      t.version++;
+      return { task: t.id, run: true };
+    }
     check(!t.lease || t.lease.until <= Date.now(), "任务正在执行");
     check(t.phase !== "cancelled" || x.op === "restartLoop", "任务已经取消");
     if (x.op === "answerLoop") {
@@ -230,7 +283,7 @@ function finish(t: FollowTask, step: Step, available: Action[]) {
 function updateTask(db: Ledger, id: string, lease: string, write: (t: FollowTask) => void) {
   return db.change((s) => {
     const t = s.tasks?.find((t) => t.id === id);
-    if (!t || !active(s) || t.lease?.id !== lease || t.lease.until <= Date.now()) return false;
+    if (!t || !active(s, t) || t.lease?.id !== lease || t.lease.until <= Date.now()) return false;
     write(t);
     t.updated = Date.now();
     t.version++;
@@ -244,7 +297,8 @@ export async function runTask(db: Ledger, id: string, rt: Runtime, automatic = f
     const t = s.tasks?.find((t) => t.id === id);
     if (
       !t ||
-      !active(s) ||
+      !active(s, t) ||
+      (t.watch && (rt.disabled || t.watch.needsReview)) ||
       closed(t) ||
       ["waiting", "paused"].includes(t.phase) ||
       t.next > started ||
@@ -252,16 +306,17 @@ export async function runTask(db: Ledger, id: string, rt: Runtime, automatic = f
     )
       return false;
     if (automatic) {
-      if (s.mode !== "运行中" || (!t.next && t.phase !== "running" && t.phase !== "ready")) return false;
+      if ((!t.watch && s.mode !== "运行中") || (!t.next && t.phase !== "running" && t.phase !== "ready")) return false;
       t.wakes = t.wakes.filter((a) => a > started - 24 * hour);
       if (t.wakes.length >= 3) {
         move(t, "blocked", "已达到每日自动核查上限，请手动继续");
+        if (t.watch) announce(t, t.reason);
         t.version++;
         return false;
       }
       t.wakes.push(started);
     }
-    if (t.phase === "tracking" || t.phase === "blocked") {
+    if (!t.watch && (t.phase === "tracking" || t.phase === "blocked")) {
       t.evidence = [];
       t.attempts = [];
       delete t.quote;
@@ -276,7 +331,7 @@ export async function runTask(db: Ledger, id: string, rt: Runtime, automatic = f
     t.next = 0;
     t.version++;
     t.updated = started;
-    if (rt.provider && !t.provider) t.provider = rt.provider.id;
+    if (!t.watch && rt.provider && !t.provider) t.provider = rt.provider.id;
     return true;
   });
   if (!ok) return;
@@ -291,7 +346,18 @@ export async function runTask(db: Ledger, id: string, rt: Runtime, automatic = f
   for (;;) {
     const s = db.read(),
       t = s.tasks?.find((v) => v.id === id);
-    if (!t || !active(s) || t.lease?.id !== lease) return;
+    if (!t || !active(s, t) || t.lease?.id !== lease) return;
+    if (t.watch) {
+      let evidence: Evidence | undefined,
+        changed = false;
+      try {
+        evidence = await recheck(t, rt);
+      } catch (error) {
+        changed = error instanceof EvidenceChanged;
+      }
+      commit((v) => recordCheck(v, evidence, changed));
+      return;
+    }
     const source = candidates(s, t, rt);
     if (source.conflict) {
       stop("公司或招聘编号不一致，请核对来源");
@@ -438,11 +504,14 @@ export async function runTask(db: Ledger, id: string, rt: Runtime, automatic = f
 export async function tickTasks(db: Ledger, rt: Runtime) {
   const s = db.read(),
     now = Date.now();
-  if (s.mode !== "运行中" || rt.disabled || !rt.provider) return;
+  if (s.mode === "停止" || rt.disabled) return;
   const due = s.tasks
     ?.filter(
       (t) =>
-        t.phase === "ready" || (t.phase === "running" && t.lease && t.lease.until <= now) || (t.next && t.next <= now),
+        (t.watch || (s.mode === "运行中" && rt.provider)) &&
+        (t.phase === "ready" ||
+          (t.phase === "running" && t.lease && t.lease.until <= now) ||
+          (t.next && t.next <= now)),
     )
     .sort((a, b) => a.updated - b.updated)[0];
   if (due) await runTask(db, due.id, rt, true);

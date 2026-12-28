@@ -24,6 +24,7 @@ export type Evidence = {
 export type Runtime = {
   provider?: ModelProvider;
   sources: PublicSource[];
+  currentSources?: () => PublicSource[];
   read: (source: PublicSource, signal: AbortSignal) => Promise<string>;
   profileDays: number;
   disabled?: boolean;
@@ -154,13 +155,16 @@ export function runtime(dir: string, demo: boolean): Runtime {
   };
   if (env.ZZ_LOOP_DISABLED === "1") return { ...empty, disabled: true };
   try {
-    const path = join(dir, "loop.json");
-    if (existsSync(path)) {
+    empty.currentSources = () => {
+      const path = join(dir, "loop.json");
+      if (!existsSync(path)) return [];
       const config = JSON.parse(readFileSync(path, "utf8"));
       check(Array.isArray(config.sources) && config.sources.length <= 100);
-      empty.sources = config.sources.map(approvedSource);
-      check(new Set(empty.sources.map((s) => s.url)).size === empty.sources.length);
-    }
+      const sources: PublicSource[] = config.sources.map(approvedSource);
+      check(new Set(sources.map((s) => s.url)).size === sources.length);
+      return sources;
+    };
+    empty.sources = empty.currentSources();
     if (env.ZZ_LOOP_API_KEY && env.ZZ_LOOP_MODEL && env.ZZ_LOOP_ENDPOINT)
       empty.provider = cloudProvider(
         endpointURL(env.ZZ_LOOP_ENDPOINT),
@@ -175,32 +179,34 @@ export function runtime(dir: string, demo: boolean): Runtime {
 export function identity(s: PublicSource) {
   return digest(JSON.stringify([s.company, s.code]));
 }
+export class EvidenceChanged extends Error {}
 export async function readEvidence(
   rt: Runtime,
   source: PublicSource,
   id: Evidence["id"],
   signal: AbortSignal,
+  localOnly = false,
 ): Promise<Evidence> {
   const raw = await rt.read(source, signal);
   const rows = await readFeed({ name: "公开岗位", url: source.url }, async () => new Response(raw));
   const matches = rows.filter(
     (p: { company: string; code: string }) => p.company === source.company && p.code === source.code,
   );
-  check(matches.length === 1);
+  if (matches.length !== 1) throw new EvidenceChanged();
   const p = matches[0];
   // Fail closed when a reviewed passage is edited or missing. Never forward the rest of a page.
-  check(source.passages.every((part) => p.jd.includes(part) && !sensitive.test(part)));
+  if (!source.passages.every((part) => p.jd.includes(part) && !sensitive.test(part))) throw new EvidenceChanged();
   const city = /北京|beijing/i.test(p.city) ? "北京" : p.city ? "非北京" : "待核实";
   const text = source.passages.join("\n");
   const explicit = text.match(/每周\s*(?:至少|不低于|不少于|要求|须|需)\s*([1-7])\s*天/);
   const days = p.days || Number(explicit?.[1] ?? 0);
-  check(!p.days || !explicit || p.days === Number(explicit[1]));
+  if (p.days && explicit && p.days !== Number(explicit[1])) throw new EvidenceChanged();
   return {
     id,
     text,
     title: p.title,
     company: p.company,
-    city,
+    city: localOnly ? p.city || "待核实" : city,
     days,
     deadline: Date.parse(p.deadline) || 0,
     closed: p.closed,

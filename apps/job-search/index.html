@@ -2,49 +2,76 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ZZ · 求职工作台</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>小诺 · 个人 AI 助手</title>
+    <meta name="description" content="小诺，主动跟进任务的个人 AI 助手。每一份托付，都有回应。" />
     <link rel="stylesheet" href="/ui.css" />
     <script src="/ui.js" defer></script>
+    <script src="/conversation.js" defer></script>
   </head>
   <body>
-    <aside>
+    <svg aria-hidden="true" width="0" height="0" class="symbols">
+      <symbol id="mark" viewBox="0 0 40 40">
+        <path
+          fill="currentColor"
+          d="M20.5 1.5C31 1.5 39 9.3 39 19.4c0 10.8-8.2 18.2-18.6 18.2-2.4 0-4.8-.4-7-.9l-6.6 1.9c-1.8.5-2.7-.5-2.3-2.1l1.2-5.8A17.2 17.2 0 0 1 1.2 19C1.2 8.8 9.7 1.5 20.5 1.5Z"
+        />
+        <g transform="rotate(-6 21 19)">
+          <path class="eyes" stroke="white" stroke-width="4.8" stroke-linecap="round" d="M16.8 15.6v5.8M27 15.6v5.8" />
+        </g>
+      </symbol>
+    </svg>
+    <aside class="glass">
       <div class="brand">
-        <svg viewBox="0 0 36 30" fill="currentColor" aria-hidden="true">
-          <path d="M2 2H35L21 23H34L33 28H1L15 7H1ZM21.5 7 10.7 23H15L25.8 7Z" fill-rule="evenodd" /></svg
-        >ZZ-Agent
+        <svg aria-hidden="true"><use href="#mark" /></svg>小诺
       </div>
       <nav id="nav" aria-label="工作区"></nav>
+      <div id="following" hidden></div>
       <button id="settings" data-op="settings">设置</button>
     </aside>
-    <main>
+    <main class="talk empty">
+      <header id="topbar">
+        <h1>新对话</h1>
+        <div class="utilities">
+          <button class="glass" data-op="capabilities" id="examples" aria-label="演示预览与能力说明"></button>
+          <button class="glass" data-op="modelPanel" id="chatModel" aria-label="模型设置"></button>
+        </div>
+      </header>
       <div id="scroll">
         <div id="connection" class="warn" hidden><span></span> <button data-op="refresh">刷新记录</button></div>
-        <div id="app">正在打开本机台账…</div>
+        <div id="app" hidden></div>
+        <div id="chat">
+          <div id="updates" aria-live="polite"></div>
+          <div id="welcome">
+            <div>
+              <svg aria-hidden="true"><use href="#mark" /></svg>小诺
+            </div>
+            <p>每一份托付，都有回应。</p>
+          </div>
+          <div id="chatLog" role="log" aria-label="本页对话"></div>
+          <div id="chatState" role="status"></div>
+        </div>
       </div>
       <div id="dock">
-        <div id="chat" hidden>
-          <div class="chatHeader">
-            <strong id="chatModel"></strong>
-            <button type="button" class="link" id="chatClear">清空</button>
-            <button type="button" class="link" id="chatToggle" aria-controls="chatBody" aria-expanded="true">
-              收起
-            </button>
-          </div>
-          <div id="chatBody">
-            <div id="chatLog" role="log" aria-label="本页对话"></div>
-            <div id="chatState" role="status"></div>
-          </div>
-          <small id="chatScope">仅对话，不执行任务 · 随提问发送最近 3 轮问答</small>
-        </div>
-        <form id="composer">
-          <input
+        <form id="composer" class="glass">
+          <textarea
             id="task"
-            aria-label="交给助手的事情或岗位链接"
+            rows="1"
+            aria-label="发消息给小诺"
             autocomplete="off"
             maxlength="4000"
-            placeholder="问问 ZZ-Agent，或粘贴岗位链接…"
-          /><button id="chatSend" aria-label="发送" title="发送"></button>
+            placeholder="问小诺，或交代一件事…"
+            autofocus
+          ></textarea>
+          <button
+            id="addLead"
+            type="button"
+            class="glass"
+            data-op="capture"
+            aria-label="添加岗位线索"
+            title="添加岗位线索"
+          ></button>
+          <button id="chatSend" aria-label="发送" title="发送"></button>
         </form>
       </div>
     </main>
