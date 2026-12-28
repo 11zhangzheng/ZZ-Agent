@@ -1,0 +1,23 @@
+{
+  "sources": {},
+  "timezone": "Asia/Shanghai",
+  "agents": {
+    "jobs-reader": {
+      "name": "求职巡查",
+      "worker": "my-computer",
+      "use": "command",
+      "command": ["node", "{cwd}/main.ts", "--tick"]
+    }
+  },
+  "rules": [
+    {
+      "name": "求职机会跟进",
+      "when": { "cron": "*/30 * * * *" },
+      "to": "jobs-reader",
+      "cwd": "~/Desktop/ZZ-Agent/apps/job-search",
+      "tell": "needed",
+      "channels": ["desktop"]
+    }
+  ],
+  "channels": { "desktop": { "name": "本机桌面" } }
+}

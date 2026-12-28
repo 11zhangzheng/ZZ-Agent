@@ -13,6 +13,7 @@
   },
   "include": [
     "bin",
+    "apps/job-search",
     "host",
     "plugins",
     "worker",
