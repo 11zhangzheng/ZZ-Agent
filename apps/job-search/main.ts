@@ -1,3 +1,6 @@
+import { cloudProvider, credential, endpointURL, listModels, validateStep } from "./model.ts";
+import { createTask, command, runTask, pauseTasks, tickTasks, attachTask } from "./loop.ts";
+import { runtime, rehearsal, demoURL, approvedSource, inspectListing } from "./tools.ts";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { readFileSync, mkdirSync } from "node:fs";
@@ -24,7 +27,7 @@ import {
   canSend,
 } from "./cases.ts";
 import { dispatch, send, subject } from "./dispatch.ts";
-import { today, saveLink, completeLink, decide } from "./today.ts";
+import { today, saveLink, completeLink, decide, linkText } from "./today.ts";
 import { configured, health, scan } from "./sources.ts";
 
 process.umask(0o077);
@@ -85,11 +88,48 @@ if (demo)
       }
     }
   });
+const rt = runtime(dir, demo);
+let testing = false;
+let connection: { endpoint: string; apiKey: string; model: string } | undefined;
+const previews = new Map<string, { at: number; row: Awaited<ReturnType<typeof inspectListing>> }>();
+function loopInfo(s: ReturnType<Ledger["read"]>) {
+  return {
+    endpoint: connection?.endpoint ?? "",
+    selectedModel: connection?.model ?? "",
+    model: rt.provider?.id ?? "",
+    disabled: !!rt.disabled,
+    sample: demo ? demoURL : undefined,
+    tasks: (s.tasks ?? []).map((t) => ({
+      id: t.id,
+      version: t.version,
+      phase: t.phase,
+      reason: t.reason,
+      question: t.question,
+      intent: t.intent,
+      provider: t.provider,
+      title:
+        s.jobs.find((j) => j.id === t.job)?.title ||
+        t.evidence[0]?.title ||
+        t.localNote?.company ||
+        t.approved?.company ||
+        new URL(t.url).hostname,
+      updated: t.updated,
+      next: t.next,
+      expires: t.lease?.until,
+      reads: t.reads,
+      calls: t.calls,
+      evidence: t.evidence,
+      quote: t.quote,
+      trace: t.trace,
+    })),
+  };
+}
 function homepage(result: unknown) {
   const s = db.read(),
     now = Date.now();
   const sources = demo ? Object.values(s.checks ?? {}) : configured(dir);
   return {
+    loop: loopInfo(s),
     revision: s.revision,
     now,
     mode: s.mode,
@@ -99,7 +139,12 @@ function homepage(result: unknown) {
     result,
     ...today(s, now),
     sources: health(s, sources, now),
-    leads: (s.leads ?? []).map((l) => ({ id: l.id, host: new URL(l.url).hostname, created: l.created })),
+    leads: (s.leads ?? [])
+      .filter(
+        (l) =>
+          !s.tasks?.some((t) => t.lead === l.id && !["cancelled", "rejected", "done", "blocked"].includes(t.phase)),
+      )
+      .map((l) => ({ id: l.id, host: new URL(l.url).hostname, created: l.created })),
   };
 }
 function view() {
@@ -107,6 +152,8 @@ function view() {
     now = Date.now();
   return {
     ...s,
+    tasks: undefined,
+    loop: loopInfo(s),
     demo,
     live,
     alerts: reminders(s, now),
@@ -124,6 +171,114 @@ async function action(x: Record<string, unknown>) {
   const now = Date.now(),
     op = x.op;
   if (op === "read" || op === "today") return;
+  if (op === "inspectListing") {
+    check(!demo && !rt.disabled && x.authorized === true, "请确认仅读取公开企业岗位");
+    try {
+      const row = await inspectListing(x.text);
+      const token = randomBytes(16).toString("hex");
+      for (const [key, value] of previews) if (value.at < now - 600000) previews.delete(key);
+      if (previews.size >= 8) previews.clear();
+      previews.set(token, { at: now, row });
+      return { token, title: row.title, company: row.company, jd: row.jd };
+    } catch {
+      throw Error("无法核实单一公开岗位。请核对官网结构化详情页，BOSS 和登录页请手动补充。");
+    }
+  }
+  if (op === "trialLoop") {
+    check(!demo && rt.provider && rt.provider.id === x.provider && x.confirmed === true, "请重新确认要试跑的模型");
+    check(!testing, "已有试跑进行中，请稍后再试");
+    const scenario = x.scenario;
+    check(scenario === "complete" || scenario === "alternate" || scenario === "unknown" || scenario === "conflict");
+    const isolated = new Ledger(":memory:");
+    testing = true;
+    try {
+      const { task } = isolated.change((s) => createTask(s, { text: demoURL, intent: "check" }, now));
+      const sample = rehearsal(scenario);
+      sample.provider = rt.provider;
+      sample.profileDays = scenario === "alternate" || scenario === "unknown" ? 0 : 4;
+      await runTask(isolated, task, sample);
+      const { phase, reason, trace, calls, quote, evidence } = isolated.read().tasks![0];
+      return { phase, reason, trace, calls, quote, evidence };
+    } finally {
+      testing = false;
+      isolated.db.close();
+    }
+  }
+  if (op === "testModel") {
+    check(!demo && rt.provider, "请先设置云端模型");
+    const obs = { intent: "check" as const, facts: [], attempts: [] };
+    try {
+      const step = await rt.provider.decide(obs, ["readSaved"], AbortSignal.timeout(20000));
+      validateStep(step, ["readSaved"], obs);
+      return { result: "模型已响应模拟工具请求，不代表已完成岗位核查" };
+    } catch {
+      throw Error("模型未返回有效工具请求，请核对地址、密钥、模型和工具支持");
+    }
+  }
+  if (op === "configureModel" || op === "models" || op === "forgetModel") {
+    check(!demo && !rt.disabled, "演练模式或已停用时不连接云端，请从启动本机入口配置");
+    if (op !== "models")
+      check(
+        !testing && !db.read().tasks?.some((t) => t.lease && t.lease.until > now),
+        "请先暂停正在核查的任务，或等待试跑结束",
+      );
+    if (op === "forgetModel") {
+      delete rt.provider;
+      connection = undefined;
+      return { result: "已移除当前会话的模型连接" };
+    }
+    const endpoint = endpointURL(x.endpoint);
+    // Never reuse an in-memory secret for a different destination (including a different path).
+    const apiKey = credential(x.apiKey === "" && connection?.endpoint === endpoint ? connection.apiKey : x.apiKey);
+    check(!endpoint.includes(apiKey), "请勿在接口地址中填写密钥");
+    if (op === "models") return { models: await listModels(endpoint, apiKey) };
+    const model = str(x.model, 128);
+    check(/^[\w./:-]{1,128}$/.test(model) && !model.includes(apiKey), "请核实模型 ID 和接口地址");
+    rt.provider = cloudProvider(endpoint, model, apiKey);
+    connection = { endpoint, model, apiKey };
+    return { result: "已设置本次会话的云端模型，尚未验证工具调用" };
+  }
+  if (["createLoop", "answerLoop", "retryLoop", "restartLoop", "pauseLoop", "cancelLoop"].includes(String(op))) {
+    check(!rt.disabled || op === "cancelLoop" || op === "pauseLoop", "智能核查已禁用");
+    const result = db.change((s) => {
+      if (op === "createLoop") {
+        check(s.mode !== "暂停" && s.mode !== "停止", "请先恢复目标");
+        const created = createTask(s, x, now);
+        if (x.preview) {
+          const token = str(x.preview),
+            item = previews.get(token);
+          check(
+            item && item.at + 600000 > now && item.row.url === linkText(x.text) && x.reviewed === true,
+            "摘录已过期或链接变化，请重新核对",
+          );
+          const passages = str(x.passages, 3800)
+            .split("\n")
+            .map((v) => v.trim())
+            .filter(Boolean);
+          check(
+            passages.every((p) => item.row.jd.includes(p)),
+            "请逐行选用公开岗位中的连续原文",
+          );
+          const record = s.tasks!.find((t) => t.id === created.task)!;
+          check(!record.lease && !["paused", "cancelled"].includes(record.phase), "请先恢复或等待原任务");
+          const { url, company, code } = item.row;
+          try {
+            record.approved = approvedSource({ url, company, code, passages });
+          } catch {
+            throw Error("请核实摘录，只保留公开职责与条件，不含链接、联系方式或个人资料");
+          }
+          if (created.duplicate) command(s, { op: "retryLoop", id: record.id, version: record.version });
+          previews.delete(token);
+          return { task: record.id, run: true };
+        }
+        return created;
+      }
+      return command(s, x);
+    });
+    if (result.run)
+      setImmediate(() => runTask(db, result.task, rt).catch(() => console.error("岗位核查中断，请从任务记录恢复")));
+    return result;
+  }
   if (op === "scan") {
     check(!demo && db.read().mode === "运行中", "请先启用目标");
     await scan(db, dir);
@@ -137,7 +292,11 @@ async function action(x: Record<string, unknown>) {
   return db.change((s) => {
     check(s.revision === x.revision, "记录已变化，请刷新重看");
     if (op === "saveLink") return saveLink(s, x.text, now);
-    if (op === "completeLink") return completeLink(s, x, now);
+    if (op === "completeLink") {
+      const r = completeLink(s, x, now);
+      attachTask(s, str(x.id), r.job ?? s.jobs[0].id);
+      return r;
+    }
     if (op === "defer" || op === "restore" || op === "review") return decide(s, x, now);
     if (op === "demoHealth") {
       check(demo);
@@ -160,6 +319,7 @@ async function action(x: Record<string, unknown>) {
       check(["运行中", "暂停", "停止"].includes(mode));
       if (mode === "运行中" && (!s.end || s.mode === "停止")) s.end = month(now);
       s.mode = mode;
+      if (mode !== "运行中") pauseTasks(s);
       if (mode !== "运行中") for (const j of s.jobs) if (j.approval) log(j, now, "撤销授权");
       return;
     }
@@ -215,6 +375,14 @@ async function action(x: Record<string, unknown>) {
 if (process.argv.includes("--tick")) {
   check(!demo);
   const events = await scan(db, dir, fetch, Date.now(), "周期入口");
+  await tickTasks(db, rt);
+  const current = db.read();
+  if (current.mode === "运行中")
+    for (const t of current.tasks ?? []) {
+      const id = "loop-" + t.id + "-" + t.version;
+      if ((t.phase === "waiting" || t.phase === "blocked") && !current.notified.includes(id))
+        events.push({ id, job: "", label: "岗位核查待处理" });
+    }
   if (!events.length) console.log("没事可做：暂无新的待办");
   else {
     const id = digest(JSON.stringify(events.map((e) => e.id))).slice(0, 20);
@@ -272,6 +440,10 @@ if (process.argv.includes("--tick")) {
       const input = JSON.parse(Buffer.concat(chunks).toString());
       const result = await action(input);
       res.setHeader("Content-Type", "application/json");
+      if (input.op === "models" || input.op === "inspectListing" || input.op === "trialLoop") {
+        res.end(JSON.stringify(result));
+        return;
+      }
       res.end(JSON.stringify(input.op === "today" || input.home === true ? homepage(result) : { ...view(), result }));
     } catch (e) {
       res.statusCode = 400;

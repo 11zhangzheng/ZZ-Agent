@@ -108,6 +108,11 @@ async function api(op, x = {}, background = false) {
       }
     } else draw();
     const result = next.result;
+    if (op === "createLoop") {
+      if ($("#task").value.trim() === x.text.trim()) $("#task").value = "";
+      if (result?.duplicate) loopPanel(s.loop.tasks.find((t) => t.id === result.task));
+      else notify("委托已保存，可在单岗核查中查看进度");
+    }
     if (result?.job || result?.lead) {
       const full = await request("read");
       if (full.revision !== next.revision) throw Error("记录已变化，请刷新");
@@ -167,6 +172,7 @@ function laterButton(d) {
     : "";
 }
 function due(d) {
+  if (d.kind === "loop") return "需要补充";
   if (d.kind === "invite" || d.kind === "mail") return d.due ? short(d.due) + " 面试" : d.action;
   return d.due ? short(d.due) + " 截止" : ["review", "verify", "days"].includes(d.kind) ? "截止时间未核实" : d.action;
 }
@@ -246,6 +252,15 @@ function drawToday() {
   } else if (next)
     html += `<div class="calm"><h2>下一场面试在${short(next.at)}</h2><p>${esc(next.company)} · ${esc(next.title)}</p>${btn("details", "查看安排", next.job, "link")}</div>`;
   else if (healthy) html += '<div class="calm"><p>暂无其他安排。</p></div>';
+  const work = summary.loop.tasks;
+  const current = work.filter((t) => !["done", "cancelled", "rejected"].includes(t.phase));
+  if (work.length) {
+    html +=
+      '<div class="between sectionTitle"><h2>单岗核查</h2>' +
+      btn("tasks", "全部任务 · " + work.length, "", "link") +
+      "</div>" +
+      loopRows((current.length ? current : work).slice(0, 2));
+  }
   app.innerHTML = html;
 }
 function statusPanel() {
@@ -376,12 +391,268 @@ function show(title, body, save = "", submit) {
 }
 const localDate = (x) => (x ? new Date(Date.parse(x) + 28800000).toISOString().slice(0, 16) : "");
 const saved = (x) => (x ? x + ":00+08:00" : "");
+
+const phaseLabel = {
+  ready: "已收下",
+  running: "核查中",
+  waiting: "等你补充",
+  blocked: "待恢复",
+  tracking: "持续跟进",
+  done: "已完成",
+  rejected: "不匹配",
+  paused: "已暂停",
+  cancelled: "已取消",
+};
+const toolLabel = {
+  readSaved: "核对本机线索",
+  readListing: "读取岗位",
+  lookupOfficial: "查证同岗官网",
+  readProfile: "核对模拟资料",
+  askUser: "请你补充",
+  proposeOutcome: "模型建议",
+  model: "模型",
+  policy: "程序核验",
+};
+function modelPanel() {
+  if (s.demo)
+    return show(
+      "云端模型",
+      "<p>当前是离线演练，使用模拟模型和虚构岗位。请双击「启动本机.command」，从设置配置云端模型。</p>" +
+        btn("demoLoop", "体验单岗核查", "", "primary"),
+    );
+  if (s.loop.disabled) return show("云端模型", "<p>本机已禁用智能核查。</p>");
+  const current = s.loop.selectedModel || s.loop.model;
+  const body = `<div class="loopHint">${current ? "当前连接　" + esc(current) : "尚未设置模型"}<p>仅使用兼容 Chat Completions 且支持工具调用的服务。请核对地址，密钥只发给你选择的服务商。</p></div>
+ <label>接口地址<input name="endpoint" type="url" autocomplete="off" required placeholder="https://服务商域名/v1" value="${esc(s.loop.endpoint)}"></label>
+ <label>API 密钥<input name="apiKey" ${s.loop.endpoint ? "" : "required"} type="password" autocomplete="new-password" minlength="8" maxlength="2048" placeholder="${s.loop.endpoint ? "留空沿用当前密钥，输入新密钥可替换" : "仅本次启动有效"}"></label>
+ <div class="row">${btn("loadModels", "获取可用模型")}<small id="modelStatus" role="status">也可以直接输入模型 ID</small></div>
+ <label>调用模型<input list="availableModels" autocomplete="off" name="model" required value="${esc(s.loop.selectedModel)}" placeholder="手动填写或从列表选择" maxlength="128"><datalist id="availableModels"></datalist></label>
+ <p class="muted">密钥不写入磁盘。关闭服务后需要重新输入，独立的定时进程无法读取本次会话。切换模型后，旧任务需明确重开。</p>
+ ${current ? btn("testModel", "测试当前模型工具调用") + btn("trialLoop", "用虚构岗位试跑") + btn("forgetModel", "移除本次连接", "", "danger") : ""}`;
+  show("云端模型", body, "用于本次会话", (x) => api("configureModel", x));
+  const reset = () => {
+    $("#availableModels").replaceChildren();
+    $("#modelStatus").textContent = "也可以直接输入模型 ID";
+  };
+  form.elements.endpoint.oninput = () => {
+    reset();
+    form.elements.apiKey.value = "";
+    const reuse = !!s.loop.endpoint && form.elements.endpoint.value === s.loop.endpoint;
+    form.elements.apiKey.required = !reuse;
+    form.elements.apiKey.placeholder = reuse ? "留空沿用当前密钥" : "新接口需要重新输入密钥";
+    form.elements.model.value = "";
+  };
+  form.elements.apiKey.oninput = reset;
+}
+async function fetchModels() {
+  const { endpoint, apiKey, model } = form.elements;
+  if (!endpoint.reportValidity() || !apiKey.reportValidity()) return;
+  const status = $("#modelStatus"),
+    button = form.querySelector('[data-op="loadModels"]');
+  const host = endpoint.value,
+    key = apiKey.value;
+  button.disabled = true;
+  status.textContent = "读取中…";
+  try {
+    const { models } = await request("models", { endpoint: host, apiKey: key });
+    if (!status.isConnected || endpoint.value !== host || apiKey.value !== key) return;
+    $("#availableModels").replaceChildren(...models.map((m) => new Option(m, m)));
+    status.textContent = models.length
+      ? "已读取 " + models.length + " 个模型，点击下方选择"
+      : "没有返回模型，请手动填写";
+    model.focus();
+    model.select();
+  } catch {
+    status.textContent = "没能获取列表，请检查地址与密钥或手填 ID。";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function inspectPublic() {
+  const text = form.elements.text.value,
+    intent = form.elements.intent.value;
+  const url = text.match(/https?:\/\/[^\s，。！；、【】「」“”<>"']+/i)?.[0];
+  if (!url) return problem(Error("请先填写一条公开岗位链接"));
+  if (!confirm("允许本机仅读取下列公开企业招聘页？不会携带登录信息。请勿提交私人或含凭据的链接。\n" + url)) return;
+  const button = form.querySelector('[data-op="inspect"]');
+  button.disabled = true;
+  button.textContent = "正在读取…";
+  try {
+    const item = await request("inspectListing", { text, authorized: true });
+    if (!button.isConnected || !modal.open) return;
+    const parts = item.jd
+      .split(/[\n。；]+/)
+      .map((p) => p.trim())
+      .filter((p) => p.length >= 4 && p.length <= 1600);
+    show(
+      "核对可公开的岗位摘录",
+      `<strong>${esc(item.company)} · ${esc(item.title)}</strong>
+    <p>仅勾选公开的职责、地点和硬条件。岗位名称与链接不发送给模型。请跳过姓名、联系方式、标识符和任何非公开信息。</p>
+    <div class="passages">${parts.map((p, i) => `<label><input type="checkbox" value="${i}" name="passage"> ${esc(p)}</label>`).join("") || "没有可用的短句，请返回手动核查。"}</div>
+    <p class="muted">确认后，仅授权此任务读取刚才的详情地址。每次读取都核对原文和岗位身份，再发出选中内容、地点类别、到岗要求与虚构经历。${intent === "track" ? "适合则跟进。" : "仅查一次。"}不投递。</p>`,
+      "授权摘录并开始",
+      () => {
+        const passages = new FormData(form)
+          .getAll("passage")
+          .map((i) => parts[Number(i)])
+          .join("\n");
+        if (!passages) return problem(Error("请至少勾选一条公开职责"));
+        api("createLoop", { intent, text, preview: item.token, reviewed: true, passages });
+      },
+    );
+  } catch (e) {
+    problem(e);
+  } finally {
+    button.disabled = false;
+    button.textContent = "读取官网并选择公开摘录";
+  }
+}
+
+function delegate(text) {
+  const phrase = text.replace(/https?:\/\/\S+/gi, "");
+  const once = /仅核实|只[看查]|不要跟进|不持续|是否适合/.test(phrase) && !/持续跟进|合适就跟进/.test(phrase);
+  show(
+    "交给助手核查",
+    field("text", "本机委托与岗位链接", text, "area") +
+      `<label>确认任务范围<select name="intent"><option value="track">适合就跟进，定期复查</option><option value="check">仅核查一次</option></select></label>
+ <div class="loopHint"><strong>北京 · Agent Harness 研发实习</strong><p>${s.demo ? "离线演练使用虚构资料和模拟工具。" : "测试期只发送预先核准的公开岗位摘录和虚构候选人资料。原始委托、链接、真实经历和回答不上传。"}</p>
+ <p>不会投递。无公开来源时先等你补充，后台调度单独启用。</p></div>
+ ${!s.demo ? btn("inspect", "读取官网并选择公开摘录", "", "link") : ""}
+ ${!s.loop.model ? '<p class="warn">尚未连接云端模型，可以先保存任务。</p>' : ""}`,
+    "确认委托",
+    (x) => api("createLoop", x),
+  );
+  form.elements.intent.value = once ? "check" : "track";
+}
+function loopRows(tasks) {
+  return tasks
+    .map(
+      (t) =>
+        `<button class="compact taskRow" data-op="task" data-id="${esc(t.id)}"><span><strong>${esc(t.title)}</strong><small>${esc(t.reason)}</small></span><span>${phaseLabel[t.phase]} ${icon("next")}</span></button>`,
+    )
+    .join("");
+}
+function taskHistory(t) {
+  const evidence = t.evidence
+    .map(
+      (e) =>
+        `<section><b>${e.id} · ${e.id === "E1" ? "原帖" : "同岗来源"}</b><p>${esc(e.text)}</p><small>${short(e.at)} · ${e.city} · ${e.days ? "每周至少 " + e.days + " 天" : "未核实天数"}${e.deadline ? " · " + short(e.deadline) + " 截止" : ""}</small></section>`,
+    )
+    .join("");
+  const trail = t.trace
+    .slice()
+    .reverse()
+    .map(
+      (a) =>
+        `<li><small>${short(a.at)} · ${toolLabel[a.tool]} ${esc(a.refs.join(" "))}</small><p>${esc(a.summary)}</p></li>`,
+    )
+    .join("");
+  return { evidence, trail };
+}
+function trialLoop() {
+  const provider = s.loop.model;
+  const name = esc(s.loop.selectedModel || provider);
+  show(
+    "用虚构岗位试跑",
+    `
+    <div class="loopHint"><strong>当前模型　${name}</strong><p>只核查一个虚构的研发实习。模型可选用模拟官网、校招页和虚构候选人资料。不会访问招聘网站、写入个人台账或投递。</p></div>
+    <label>选择一种情况<select name="scenario">
+      <option value="alternate">原帖缺要求，校招页有补充，本人天数未知</option>
+      <option value="complete">原帖条件齐全，虚构候选人满足要求</option>
+      <option value="unknown">两个来源都没有写到岗天数</option>
+      <option value="conflict">工作地点为上海，与北京目标冲突</option>
+    </select></label>
+    <p>将向当前服务商发送虚构数据，最多调用模型 6 次，可能产生费用。返回不会撤销已经开始的试跑。</p>
+    <p id="trialStatus" role="status"></p>`,
+    "确认并试跑一次",
+    async ({ scenario }) => {
+      const status = $("#trialStatus");
+      const submit = form.querySelector(".bar .primary");
+      if (submit.disabled) return;
+      submit.disabled = true;
+      form.elements.scenario.disabled = true;
+      status.textContent = "模型正在选择工具，最多等待 90 秒…";
+      try {
+        const t = await request("trialLoop", { provider, scenario, confirmed: true });
+        if (!status.isConnected || !modal.open) return;
+        const { evidence, trail } = taskHistory(t);
+        show(
+          "试跑结果 · " + phaseLabel[t.phase],
+          `
+          <small>${name} · 虚构数据 · 模型请求 ${t.calls}/6 次</small>
+          <div class="loopHint">${esc(t.reason)}${t.quote ? "<p>原文　“" + esc(t.quote) + "”</p>" : ""}</div>
+          <h3>模拟岗位证据</h3>${evidence || "<p>未取得岗位证据</p>"}
+          <h3>执行记录</h3><ol class="trace">${trail}</ol>
+          <p>试跑到此结束，结果仅在此显示。</p>${btn("trialLoop", "换个场景")}${btn("modelPanel", "模型设置")}`,
+        );
+      } catch (e) {
+        if (status.isConnected && modal.open) {
+          status.textContent = "";
+          problem(e);
+          submit.disabled = false;
+          form.elements.scenario.disabled = false;
+        }
+      }
+    },
+  );
+}
+function loopPanel(t) {
+  if (!t) return notify("任务已变化，请刷新");
+  const canResume = t.phase !== "running" || t.expires <= Date.now();
+  const done = ["cancelled", "done", "rejected"].includes(t.phase);
+  const questions =
+    t.question === "days"
+      ? '<label>每周能到岗几天？<input name="days" type="number" required min="1" max="7"></label>'
+      : t.question === "source"
+        ? field("company", "公司名称") +
+          field("code", "招聘编号（用于同岗核对）") +
+          field("jd", "原帖职责 · 仅保存在本机", "", "area")
+        : "";
+  const btnFor = (op, title, style = "") => btn(op, title, t.id, style);
+  const { evidence, trail } = taskHistory(t);
+  show(
+    "单岗核查 · " + phaseLabel[t.phase],
+    `<h3>${esc(t.title)}</h3>
+ <div class="loopHint">${esc(t.reason)}${t.quote ? "<p>原文　“" + esc(t.quote) + "”</p>" : ""}</div>
+ <p>${t.intent === "track" ? "适合则跟进" : "只核查一次"} · 不投递</p>
+ ${t.next ? "<p>建议复查时间　" + short(t.next) + "</p><small>未验证调度，请到时手动继续或启用单独配置的周期入口。</small>" : ""}
+ ${questions ? questions + "<p class='muted'>回答只用于本机当前任务，不发往云端。</p>" : ""}
+ <div class="row">${!done && t.phase !== "paused" ? btnFor("pauseLoop", "暂停") : ""}${!done ? btnFor("cancelLoop", "取消任务", "danger") : ""}
+ ${canResume && !done && !questions ? btnFor("retryLoop", "继续核查", "primary") : ""}${canResume ? btnFor("restartLoop", "重开任务") : ""}
+ ${t.phase === "running" ? btn("refresh", "刷新状态") : ""}</div>
+ <h3>已核实证据</h3>${evidence || "<p>暂无获准的公开岗位摘录。</p>"}
+ <h3>执行记录</h3><small>${esc(t.provider || "未配置模型")} · 本轮决策 ${t.calls}/6 · 来源读取 ${t.reads}/4</small>
+ <ol class="trace">${trail}</ol>`,
+    questions ? "保存并继续" : "",
+    (x) => api("answerLoop", { ...x, id: t.id, version: t.version }),
+  );
+  modal.classList.add("drawer");
+}
+function taskAction(op, id) {
+  const t = s.loop.tasks.find((t) => t.id === id);
+  if (op === "task") return loopPanel(t);
+  if (op === "restartLoop" && !confirm("使用当前模型重新核查？保留记录，重新获取证据。")) return;
+  if (op === "cancelLoop" && !confirm("确定取消这项跟进？")) return;
+  return api(op, { id, version: t.version });
+}
+function refreshWhileRunning() {
+  if (document.hidden || busy || modal.open || !home) return;
+  if (summary?.loop?.tasks.some((t) => ["ready", "running"].includes(t.phase))) poll();
+}
+setInterval(refreshWhileRunning, 1800);
+modal.addEventListener("close", () => {
+  if (form.elements.apiKey) form.elements.apiKey.value = "";
+});
+
 function capture(value = "") {
   show(
     "添加岗位",
     field("text", "粘贴一条 HTTPS 岗位链接或分享文字", value, "area") +
       '<p class="muted">先存为待核实线索，稍后可从机会补齐。不会访问网站、联系招聘方或投递。</p>' +
-      btn("add", "直接录入完整岗位"),
+      btn("delegate", "让助手核查", "", "link") +
+      btn("add", "直接录入完整岗位") +
+      (s.demo ? btn("demoLoop", "试一条模拟委托", "", "link") : ""),
     "收下链接",
     (x) => api("saveLink", x),
   );
@@ -400,13 +671,23 @@ function action(op, id) {
   if (op === "refresh") return api(home ? "today" : "read");
   if (op === "status") return statusPanel();
   if (op === "demoHealth") return api(op, { fail: !healthText().bad.length });
+  if (op === "inspect") return inspectPublic();
+  if (op === "testModel") return api(op);
+  if (op === "trialLoop") return trialLoop();
+  if (op === "modelPanel") return modelPanel();
+  if (op === "loadModels") return fetchModels();
+  if (op === "forgetModel") return api(op);
+  if (op === "demoLoop") return delegate("帮我核查这个岗位，适合就持续跟进，先别投。 " + s.loop.sample);
+  if (op === "delegate") return delegate(form.elements.text.value);
+  if (op === "tasks") return show("全部核查任务", loopRows(s.loop.tasks));
+  if (["task", "pauseLoop", "cancelLoop", "retryLoop", "restartLoop"].includes(op)) return taskAction(op, id);
   if (op === "capture") return capture();
   if (op === "settings") {
     return show(
       "设置",
       `<p>${s.demo ? "演练 · 关闭服务后清空" : s.live ? "本机 · 已开放邮件执行" : "本机 · 外发关闭"} · 目标${esc(s.mode)}</p>
-   <div class="row">${btn("profile", "个人资料")}${s.mode === "运行中" ? btn("mode", "暂停", "暂停") : btn("mode", s.mode === "暂停" ? "恢复" : "启用一个月", "运行中")}${btn("mode", "全部停止", "停止", "danger")}</div>
-   <p>定时巡查需单独启用。本页只读取状态。</p><div class="row">${btn("sources", "来源与收件")}${!s.demo && s.mode === "运行中" ? btn("scan", "检查已配置来源") : ""}${btn("refresh", "刷新记录")}</div>`,
+   <div class="row">${btn("modelPanel", "云端模型", "", "primary")}${btn("profile", "个人资料")}${s.mode === "运行中" ? btn("mode", "暂停", "暂停") : btn("mode", s.mode === "暂停" ? "恢复" : "启用一个月", "运行中")}${btn("mode", "全部停止", "停止", "danger")}</div>
+   <p class="muted">核查模型　${s.demo ? "离线演练" : esc(s.loop.selectedModel || s.loop.model || "未配置")}</p> <p>定时巡查需单独启用。本页只读取状态。</p><div class="row">${btn("sources", "来源与收件")}${!s.demo && s.mode === "运行中" ? btn("scan", "检查已配置来源") : ""}${btn("refresh", "刷新记录")}</div>`,
     );
   }
   if (op === "leads")
@@ -442,6 +723,7 @@ function action(op, id) {
     const d = [...summary.queue, ...summary.later].find((i) => i.id === id);
     if (!d) return notify("事项已变化，请刷新");
     if (op === "defer" || op === "restore") return api(op, { id, version: d.version, until: d.later });
+    if (d.kind === "loop") return taskAction("task", d.id);
     if (d.kind === "mail") return action("link", d.message);
     const job = s.jobs.find((k) => k.id === d.job);
     if (op === "proof" || ["review", "days", "verify"].includes(d.kind)) return reviewPanel(d, job, op === "proof");
@@ -612,11 +894,7 @@ document.addEventListener("click", async (e) => {
   notify("");
   const { op, id } = button.dataset;
   try {
-    if (
-      home &&
-      !s.jobs &&
-      ["proof", "choose", "details", "lead", "leads", "sources", "profile", "settings", "add"].includes(op)
-    ) {
+    if (home && !s.jobs && ["proof", "choose", "details", "lead", "leads", "sources", "profile", "add"].includes(op)) {
       busy = true;
       const full = await request("read");
       if (full.revision !== summary.revision) throw Error("记录已变化，请刷新重看");
@@ -633,7 +911,12 @@ $("#composer").onsubmit = (e) => {
   e.preventDefault();
   const value = $("#task").value.trim();
   if (!value) return;
-  if (/https?:\/\//i.test(value)) return capture(value);
+  if (/https?:\/\//i.test(value)) {
+    const words = value.replace(/https?:\/\/\S+/gi, "");
+    if (/核查|核实|帮我看|帮我查|是否适合|跟进|匹配|适合|分析/.test(words) && !/只收藏|仅保存|只保存/.test(words))
+      return delegate(value);
+    return capture(value);
+  }
   show(
     "任务草稿",
     field("draft", "任务内容", value, "area") + "<p>仅保留在当前页面。没有安排执行时间，自动执行未启用。</p>",

@@ -1,3 +1,4 @@
+import type { FollowTask } from "./loop.ts";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 
@@ -75,6 +76,7 @@ export type SourceCheck = {
 };
 export type State = {
   // Optional extensions keep the original SQLite JSON ledger readable in both directions.
+  tasks?: FollowTask[];
   leads?: { id: string; url: string; created: number }[];
   decisions?: Record<string, { version: string; until?: number; result?: string; at: number }>;
   checks?: Record<string, SourceCheck>;
@@ -220,6 +222,7 @@ export function match(p: Profile, j: Post) {
   if (!p.facts) ask.push("项目经历");
   if (!p.graduate || !p.start) ask.push("毕业与到岗日期");
   return {
+    onlyMissingDomain: !domain && bad.length === 1,
     group: bad.length ? "已过滤" : ask.length ? "待核实" : evidence ? "核心方向" : "相邻方向",
     reason:
       [...bad, ...ask.map((x) => "待确认" + x), ...new Set(evidence ?? [])].join(" · ") || "智能体相关，需复核职责",

@@ -21,7 +21,7 @@ export function linkText(value: unknown) {
   );
   return url.href;
 }
-function key(raw: string) {
+export function key(raw: string) {
   if (!raw || !URL.canParse(raw)) return "";
   const u = new URL(raw);
   return boss(u.hostname) && /^\/job_detail\/[^/]+\.html$/.test(u.pathname) ? "boss:" + u.pathname : u.href;
@@ -87,6 +87,27 @@ export function today(s: State, now: number) {
     const until = later && saved?.until && saved.until > now ? Math.min(saved.until, cutoff) : 0;
     items.push({ ...d, later, until });
   }
+  for (const t of s.tasks ?? []) {
+    if (t.phase !== "waiting") continue;
+    const job = s.jobs.find((j) => j.id === t.job);
+    add({
+      id: t.id,
+      version: String(t.version),
+      job: t.job ?? "",
+      title: job?.title || t.evidence[0]?.title || t.localNote?.company || "岗位核查待补充",
+      company: job?.company || t.evidence[0]?.company || new URL(t.url).hostname,
+      source: "单岗跟进",
+      kind: "loop",
+      action: "补充回答",
+      reason:
+        t.question === "days" && t.evidence.some((e) => e.days)
+          ? "岗位要求每周至少 " + Math.max(...t.evidence.map((e) => e.days)) + " 天，你能到岗几天？"
+          : t.reason,
+      detail: "只保存在本机，不会将真实回答上传给模型。",
+      due: Date.parse(job?.deadline ?? "") || 0,
+      rank: 1,
+    });
+  }
   for (const m of s.inbox) {
     const id = "mail-" + digest(m.id);
     add({
@@ -110,7 +131,21 @@ export function today(s: State, now: number) {
     const m = match(s.profile, j),
       deadline = Date.parse(j.deadline) || 0;
     const candidate = ["待审", "已沟通"].includes(j.status);
-    if (candidate && (j.closed || m.group === "已过滤" || (deadline && deadline <= now))) continue;
+    if (
+      j.status === "待审" &&
+      !j.approval &&
+      s.tasks?.some(
+        (t) => t.job === j.id && (t.phase === "waiting" || (t.phase === "rejected" && t.updated >= j.updated)),
+      )
+    ) {
+      continue;
+    }
+    const semantic = s.tasks?.find(
+      (t) => t.job === j.id && ["tracking", "done"].includes(t.phase) && t.updated >= j.updated,
+    );
+    // This only changes visibility. Never use a semantic verdict to authorize delivery.
+    const recovered = semantic && m.onlyMissingDomain;
+    if (candidate && (j.closed || (m.group === "已过滤" && !recovered) || (deadline && deadline <= now))) continue;
     tracking++;
     const base = { job: j.id, company: j.company, title: j.title, source: j.source, version: String(j.rev) };
     function decision(kind: string, action: string, reason: string, detail: string, rank: number, due = 0) {
@@ -165,7 +200,8 @@ export function today(s: State, now: number) {
         reason,
         askDays
           ? "个人资料未填写每周天数，本次选择仅用于这个岗位。"
-          : m.reason + (boss(j.url ? new URL(j.url).hostname : "") ? " · BOSS 需本人操作" : ""),
+          : (recovered ? semantic.reason : m.reason) +
+              (boss(j.url ? new URL(j.url).hostname : "") ? " · BOSS 需本人操作" : ""),
         urgent ? 1 : 2,
         deadline,
       );
