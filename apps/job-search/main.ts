@@ -94,6 +94,7 @@ let connection: { endpoint: string; apiKey: string; model: string } | undefined;
 const previews = new Map<string, { at: number; row: Awaited<ReturnType<typeof inspectListing>> }>();
 function loopInfo(s: ReturnType<Ledger["read"]>) {
   return {
+    chat: rt.provider?.chat?.info,
     endpoint: connection?.endpoint ?? "",
     selectedModel: connection?.model ?? "",
     model: rt.provider?.id ?? "",
@@ -171,6 +172,13 @@ async function action(x: Record<string, unknown>) {
   const now = Date.now(),
     op = x.op;
   if (op === "read" || op === "today") return;
+  if (op === "chat") {
+    const chat = rt.provider?.chat;
+    check(!demo && !rt.disabled && chat, "请先在设置中连接云端模型");
+    const reply = await chat.send(x);
+    check(rt.provider?.chat === chat, "模型连接已变化，已忽略原回复，请刷新并重新确认");
+    return reply;
+  }
   if (op === "inspectListing") {
     check(!demo && !rt.disabled && x.authorized === true, "请确认仅读取公开企业岗位");
     try {
@@ -440,7 +448,7 @@ if (process.argv.includes("--tick")) {
       const input = JSON.parse(Buffer.concat(chunks).toString());
       const result = await action(input);
       res.setHeader("Content-Type", "application/json");
-      if (input.op === "models" || input.op === "inspectListing" || input.op === "trialLoop") {
+      if (input.op === "chat" || input.op === "models" || input.op === "inspectListing" || input.op === "trialLoop") {
         res.end(JSON.stringify(result));
         return;
       }

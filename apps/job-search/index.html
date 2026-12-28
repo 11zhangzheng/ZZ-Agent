@@ -22,15 +22,31 @@
         <div id="connection" class="warn" hidden><span></span> <button data-op="refresh">刷新记录</button></div>
         <div id="app">正在打开本机台账…</div>
       </div>
-      <form id="composer">
-        <input
-          id="task"
-          aria-label="交给助手的事情或岗位链接"
-          autocomplete="off"
-          maxlength="4000"
-          placeholder="粘贴链接，或说“帮我核查这个岗位”…"
-        /><button aria-label="预览"></button>
-      </form>
+      <div id="dock">
+        <div id="chat" hidden>
+          <div class="chatHeader">
+            <strong id="chatModel"></strong>
+            <button type="button" class="link" id="chatClear">清空</button>
+            <button type="button" class="link" id="chatToggle" aria-controls="chatBody" aria-expanded="true">
+              收起
+            </button>
+          </div>
+          <div id="chatBody">
+            <div id="chatLog" role="log" aria-label="本页对话"></div>
+            <div id="chatState" role="status"></div>
+          </div>
+          <small id="chatScope">仅对话，不执行任务 · 随提问发送最近 3 轮问答</small>
+        </div>
+        <form id="composer">
+          <input
+            id="task"
+            aria-label="交给助手的事情或岗位链接"
+            autocomplete="off"
+            maxlength="4000"
+            placeholder="问问 ZZ-Agent，或粘贴岗位链接…"
+          /><button id="chatSend" aria-label="发送" title="发送"></button>
+        </form>
+      </div>
     </main>
     <dialog aria-labelledby="modal-title"><form></form></dialog>
     <div id="toast" role="status"></div>

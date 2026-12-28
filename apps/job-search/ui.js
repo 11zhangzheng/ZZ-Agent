@@ -95,7 +95,7 @@ async function api(op, x = {}, background = false) {
     const focused = background ? document.activeElement : null;
     const target = focused?.closest("[data-op]")?.dataset;
     $("#connection").hidden = true;
-    s = next;
+    updateView(next);
     modal.close();
     if (compact) {
       summary = s;
@@ -116,7 +116,7 @@ async function api(op, x = {}, background = false) {
     if (result?.job || result?.lead) {
       const full = await request("read");
       if (full.revision !== next.revision) throw Error("记录已变化，请刷新");
-      s = full;
+      updateView(full);
       action(result.job ? "details" : "lead", result.job || result.lead);
       const p = document.createElement("p");
       p.className = "warn";
@@ -422,7 +422,7 @@ function modelPanel() {
     );
   if (s.loop.disabled) return show("云端模型", "<p>本机已禁用智能核查。</p>");
   const current = s.loop.selectedModel || s.loop.model;
-  const body = `<div class="loopHint">${current ? "当前连接　" + esc(current) : "尚未设置模型"}<p>仅使用兼容 Chat Completions 且支持工具调用的服务。请核对地址，密钥只发给你选择的服务商。</p></div>
+  const body = `<div class="loopHint">${current ? "当前连接　" + esc(current) : "尚未设置模型"}<p>文字对话需要兼容 Chat Completions 的服务。岗位核查还需支持工具调用。请核对地址，密钥只发给你选择的服务商。</p></div>
  <label>接口地址<input name="endpoint" type="url" autocomplete="off" required placeholder="https://服务商域名/v1" value="${esc(s.loop.endpoint)}"></label>
  <label>API 密钥<input name="apiKey" ${s.loop.endpoint ? "" : "required"} type="password" autocomplete="new-password" minlength="8" maxlength="2048" placeholder="${s.loop.endpoint ? "留空沿用当前密钥，输入新密钥可替换" : "仅本次启动有效"}"></label>
  <div class="row">${btn("loadModels", "获取可用模型")}<small id="modelStatus" role="status">也可以直接输入模型 ID</small></div>
@@ -643,6 +643,10 @@ function refreshWhileRunning() {
 setInterval(refreshWhileRunning, 1800);
 modal.addEventListener("close", () => {
   if (form.elements.apiKey) form.elements.apiKey.value = "";
+  if (!modal.open && form.querySelector("#chatPreview")) {
+    form.onsubmit = null;
+    form.replaceChildren();
+  }
 });
 
 function capture(value = "") {
@@ -898,7 +902,7 @@ document.addEventListener("click", async (e) => {
       busy = true;
       const full = await request("read");
       if (full.revision !== summary.revision) throw Error("记录已变化，请刷新重看");
-      s = full;
+      updateView(full);
     }
     busy = false;
     action(op, id);
@@ -907,28 +911,139 @@ document.addEventListener("click", async (e) => {
     problem(error);
   }
 });
+// This page owns the whole chat session. No transcript goes into the job ledger or browser storage.
+const chatSession = { id: "", turns: [], pending: null };
+const taskInput = $("#task");
+function updateView(next) {
+  if (chatSession.id && chatSession.id !== next.loop?.chat?.id) clearChat();
+  s = next;
+}
+function expandChat(expanded) {
+  $("#chatBody").hidden = !expanded;
+  $("#chatToggle").textContent = expanded ? "收起" : "展开";
+  $("#chatToggle").setAttribute("aria-expanded", String(expanded));
+  $("#chatLog").scrollTop = $("#chatLog").scrollHeight;
+}
+function clearChat() {
+  chatSession.id = "";
+  chatSession.turns = [];
+  chatSession.pending = null;
+  $("#chat").hidden = true;
+  $("#chatLog").replaceChildren();
+  $("#chatState").textContent = "";
+  $("#chatSend").disabled = false;
+  taskInput.readOnly = false;
+}
+$("#chatClear").onclick = () => {
+  taskInput.value = "";
+  clearChat();
+  taskInput.focus();
+  notify("已清空对话，再次发送前会重新确认");
+};
+$("#chatToggle").onclick = () => expandChat($("#chatBody").hidden);
+function chatLine(value, question = false) {
+  const line = document.createElement("p");
+  line.textContent = value;
+  if (question) line.className = "question";
+  $("#chatLog").append(line);
+}
+function drawChat(message = "", error = false) {
+  const label = s.loop.chat.model;
+  $("#chat").hidden = false;
+  $("#chatModel").textContent = "ZZ-Agent · " + label;
+  $("#chatModel").title = label;
+  $("#chatLog").replaceChildren();
+  for (const turn of chatSession.turns) {
+    chatLine(turn.question, true);
+    chatLine(turn.answer);
+  }
+  if (chatSession.pending) chatLine(chatSession.pending.question, true);
+  $("#chatState").className = error ? "warn" : "";
+  $("#chatState").textContent = message;
+  $("#chatSend").disabled = !!chatSession.pending;
+  taskInput.readOnly = !!chatSession.pending;
+  expandChat(true);
+}
+async function sendChat(question, connection) {
+  if (chatSession.pending) return;
+  if (connection !== s.loop?.chat?.id) return notify("连接已变化，请重新确认");
+  chatSession.id = connection;
+  const pending = { question };
+  chatSession.pending = pending;
+  taskInput.value = "";
+  drawChat("正在等待模型回复…");
+  const start = performance.now();
+  try {
+    const result = await request("chat", {
+      confirmed: true,
+      connection,
+      question,
+      history: chatSession.turns.slice(-3),
+    });
+    if (chatSession.pending !== pending) return;
+    if (result.connection !== connection) throw Error("模型已变化，请刷新后重新确认");
+    chatSession.turns.push({ question, answer: result.answer });
+    chatSession.pending = null;
+    drawChat("已回复 · " + ((performance.now() - start) / 1000).toFixed(1) + " 秒");
+  } catch (error) {
+    if (chatSession.pending !== pending) return;
+    chatSession.pending = null;
+    taskInput.value = question;
+    drawChat(error instanceof TypeError ? "本机连接中断，结果未核实。请检查工作台后手动重试。" : error.message, true);
+  }
+  if (!modal.open && (document.activeElement === document.body || document.activeElement === taskInput))
+    taskInput.focus();
+}
+function askChat(question) {
+  notify("");
+  const info = s.loop?.chat;
+  if (!info || s.demo || s.loop.disabled) {
+    const reason = s.demo
+      ? "离线演练不会发送消息。请用「启动本机.command」连接模型。"
+      : s.loop?.disabled
+        ? "此服务已禁用云端模型。"
+        : s.loop?.model
+          ? "当前服务不支持文字对话，请用新版「启动本机.command」重新打开并配置模型。"
+          : "先在设置中选择云端模型。你的问题仍保留在输入框。";
+    return show(
+      "消息尚未发送",
+      "<p>" +
+        esc(reason) +
+        "</p>" +
+        (!s.demo && !s.loop?.disabled ? btn("modelPanel", "云端模型设置", "", "primary") : ""),
+    );
+  }
+  if (chatSession.id === info.id) return sendChat(question, info.id);
+  show(
+    "发送给当前模型？",
+    `
+    <div class="loopHint"><strong>${esc(info.model)}</strong><p>${esc(info.origin)}</p></div>
+    <strong>本次发送的内容</strong><pre id="chatPreview">${esc(question)}</pre>
+    <p>确认后，本页普通提问会发送到上面的服务，每次附带最近 3 轮问答，可能产生费用。仅用于对话，不会创建任务、设置提醒或投递。</p>
+    <p class="muted">不附带个人资料、简历或岗位台账。请勿输入隐私或密钥。清空对话、刷新或更换模型后需要重新确认。</p>`,
+    "确认并发送",
+    () => {
+      if (!modal.open || chatSession.pending) return;
+      modal.close();
+      sendChat(question, info.id);
+    },
+  );
+  form.querySelector('[data-op="back"]').textContent = "仅保留草稿";
+}
 $("#composer").onsubmit = (e) => {
   e.preventDefault();
-  const value = $("#task").value.trim();
-  if (!value) return;
+  const value = taskInput.value.trim();
+  if (!value || chatSession.pending || modal.open) return;
   if (/https?:\/\//i.test(value)) {
     const words = value.replace(/https?:\/\/\S+/gi, "");
     if (/核查|核实|帮我看|帮我查|是否适合|跟进|匹配|适合|分析/.test(words) && !/只收藏|仅保存|只保存/.test(words))
       return delegate(value);
     return capture(value);
   }
-  show(
-    "任务草稿",
-    field("draft", "任务内容", value, "area") + "<p>仅保留在当前页面。没有安排执行时间，自动执行未启用。</p>",
-    "保留在输入框",
-    (x) => {
-      $("#task").value = x.draft;
-      modal.close();
-    },
-  );
+  askChat(value);
 };
 $("#task").addEventListener("keydown", (e) => {
-  if (e.isComposing && e.key === "Enter") e.preventDefault();
+  if ((e.isComposing || e.keyCode === 229) && e.key === "Enter") e.preventDefault();
 });
 $("#composer").insertAdjacentHTML("afterbegin", icon("star"));
 $("#composer button").innerHTML = icon("send");

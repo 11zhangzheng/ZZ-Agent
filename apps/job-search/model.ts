@@ -1,3 +1,4 @@
+import { textChat } from "./chat.ts";
 import { check, digest } from "./cases.ts";
 
 export const actions = [
@@ -26,6 +27,7 @@ export type Observation = {
 };
 export interface ModelProvider {
   readonly id: string;
+  readonly chat?: ReturnType<typeof textChat>;
   decide(observation: Observation, allowed: Action[], signal: AbortSignal): Promise<unknown>;
 }
 
@@ -140,6 +142,7 @@ export function cloudProvider(endpoint: string, model: string, apiKey: string, r
       /^[\w./:-]{1,128}$/.test(model),
   );
   return {
+    chat: textChat(url, model, apiKey, request),
     id: "chat-v1/" + model + "/" + digest(url.href).slice(0, 12),
     async decide(obs, allowed, signal) {
       const body = JSON.stringify({ model, ...envelope(obs, allowed) });

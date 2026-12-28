@@ -892,3 +892,79 @@ dialog .compact {
 .passages input {
   accent-color: #105d43;
 }
+
+#dock {
+  width: 100%;
+  max-width: 1140px;
+  min-width: 0;
+  margin: 0 auto;
+}
+#chat {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  margin-bottom: 9px;
+  padding: 8px clamp(12px, 1.4vw, 20px) 12px;
+  overflow-wrap: anywhere;
+  box-shadow: 0 3px 15px #143f2810;
+}
+.chatHeader {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+#chatModel {
+  color: var(--green);
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#chatLog {
+  overflow-y: auto;
+  max-height: min(37dvh, 400px);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+#chatLog p {
+  white-space: pre-wrap;
+  line-height: 1.65;
+  margin: 8px 0 14px;
+}
+#chatLog .question {
+  background: #eaf3ed;
+  color: #184734;
+  margin-left: auto;
+  width: fit-content;
+  padding: 8px 14px;
+  border-radius: 13px 13px 3px 13px;
+  max-width: 90%;
+}
+#chatScope,
+#chatState {
+  display: block;
+  font-size: 13px;
+}
+#chatState:not(:empty) {
+  margin: 8px 0;
+  color: var(--green);
+}
+#chatState.warn:not(:empty) {
+  color: #78461a;
+}
+#composer #chatSend:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+#composer #chatSend:hover {
+  background: #edf5f0;
+}
+@media (max-height: 570px) {
+  #chatLog {
+    max-height: 20dvh;
+  }
+  #chat {
+    max-height: 46dvh;
+    overflow: auto;
+  }
+}
