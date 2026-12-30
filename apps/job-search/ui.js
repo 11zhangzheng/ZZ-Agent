@@ -263,7 +263,7 @@ function drawToday() {
   const current = work.filter((t) => !["done", "cancelled", "rejected"].includes(t.phase));
   if (work.length) {
     html +=
-      '<div class="between sectionTitle"><h2>单岗核查</h2>' +
+      '<div class="between sectionTitle"><h2>跟进任务</h2>' +
       btn("tasks", "全部任务 · " + work.length, "", "link") +
       "</div>" +
       loopRows((current.length ? current : work).slice(0, 2));
@@ -606,6 +606,7 @@ function trialLoop() {
 }
 function loopPanel(t) {
   if (!t) return notify("任务已变化，请刷新");
+  if (t.daily) return dailyPanel(t);
   if (t.watch) return watchPanel(t);
   const canResume = t.phase !== "running" || t.expires <= Date.now();
   const done = ["cancelled", "done", "rejected"].includes(t.phase);
@@ -670,7 +671,35 @@ function capture(value = "") {
   );
   form.elements.text.focus();
 }
+function searchStatus(b) {
+  return `<b>百度千帆搜索 · 标准版</b><p>${esc(b.state)}</p>${b.day ? `<small>今日已用 ${b.today}/40 · 本月已用 ${b.month}/1200（北京时间）</small>` : ""}`;
+}
+async function testSearch() {
+  const panel = $("#baiduStatus");
+  if (!panel || !confirm("向百度千帆搜索「百度智能云千帆」？测试占用 1 次标准版额度。")) return;
+  const button = $("#testSearch");
+  button.disabled = true;
+  panel.textContent = "正在测试百度千帆…";
+  try {
+    s.loop.baidu = await request("testSearch", { confirmed: true });
+  } catch (e) {
+    try {
+      s.loop.baidu = (await request("today")).loop.baidu;
+    } catch {}
+    notify(e.message);
+  } finally {
+    panel.innerHTML = searchStatus(s.loop.baidu);
+    button.disabled = !s.loop.baidu.remaining;
+  }
+}
 function action(op, id) {
+  if (["dailyPause", "dailyResume", "dailyCancel"].includes(op)) {
+    const t = s.loop.tasks.find((t) => t.id === id);
+    if (!t?.daily) return;
+    if (op === "dailyCancel" && !confirm("取消每日搜索？保留已核实的岗位记录。")) return;
+    return api("dailyControl", { id, version: t.version, action: op.slice(5).toLowerCase() });
+  }
+  if (op === "testSearch") return testSearch();
   const j = s.jobs?.find((k) => k.id === id),
     p = s.profile;
   if (op === "back") return modal.close();
@@ -692,8 +721,9 @@ function action(op, id) {
       <div class="loopHint"><b>你</b><p>帮我核对这个岗位，有变化就告诉我。</p>
       <b>小诺</b><p>请发来企业官网的公开岗位链接，或提供已配置的岗位编号。</p></div>
       <p>小诺会展示核实到的条件和来源。只有你确认跟进后，才会保存任务。离页复查需要启用本机 Autoloop 周期入口。</p>
+      ${s.loop.boards && !s.loop.chat?.textOnly ? `<div class="loopHint"><b>帮我找北京的 Agent 实习</b><p>连接支持工具的模型后，可搜索 SmartRecruiters 上 ${esc(s.loop.boards.join("、"))} 的公开岗位。先确认搜索条件，再选择允许读取的页面。详情阅读需要本机 Chrome。</p></div>` : ""}
       <h3>能力与隐私</h3>
-      <p>可以多轮问答。每轮模型最多选择一次岗位查询，由本机核实结果。对话中暂不支持全网搜岗、自动投递或发信。</p>
+      <p>可以多轮问答。${s.loop.webSearch ? "授权后可以用百度千帆搜索、读取公开页面并调整关键词，由本机核实来源。试试“每天帮我找北京的 Agent 实习”，确认后可持续搜索。" : "目前未配置百度千帆通用搜索。"}不支持自动投递或发信。</p>
       <p>普通聊天仅在本页保留。已确认的任务与证据保存在本机，新对话不会取消任务。</p>
       ${btn("modelPanel", "模型设置", "", "link")}`,
     );
@@ -721,7 +751,7 @@ function action(op, id) {
   if (op === "tasks")
     return show(
       "任务",
-      `<p>${esc(scheduleText())}</p>` +
+      `<p>单岗复查 · ${esc(scheduleText())}</p>` +
         (loopRows(s.loop.tasks) || "<p>还没有任务。在对话中查询一个岗位，确认后就会出现在这里。</p>") +
         btn("go", "求职工作台", "今日", "link"),
     );
@@ -730,8 +760,9 @@ function action(op, id) {
   if (op === "settings") {
     return show(
       "设置",
-      `<p>${s.demo ? "演练 · 关闭服务后清空" : s.live ? "本机 · 已开放邮件执行" : "本机 · 外发关闭"} · 全面搜岗${esc(s.mode)}</p><p>单岗跟进独立执行。暂停搜岗不影响已授权单岗，紧急停止会暂停全部任务。</p>
+      `<p>${s.demo ? "演练 · 关闭服务后清空" : s.live ? "本机 · 已开放邮件执行" : "本机 · 外发关闭"} · 全面搜岗${esc(s.mode)}</p><p>单岗跟进和每日搜索独立执行。暂停全面搜岗不影响这两类任务，紧急停止会暂停全部任务。</p>
    <div class="row">${btn("modelPanel", "云端模型", "", "primary")}${btn("profile", "个人资料")}${s.mode === "停止" ? btn("mode", "解除停止，保持搜岗关闭", "未启用") : s.mode === "运行中" ? btn("mode", "暂停搜岗", "暂停") : btn("mode", s.mode === "暂停" ? "恢复" : "启用一个月", "运行中")}${btn("mode", "紧急停止", "停止", "danger")}</div>
+   <div class="loopHint"><div id="baiduStatus">${searchStatus(s.loop.baidu)}</div><button type="button" data-op="testSearch" id="testSearch" ${s.loop.baidu.remaining && s.mode !== "停止" ? "" : "disabled"}>测试连接</button></div>
    <p class="muted">核查模型　${s.demo ? "离线演练" : esc(s.loop.selectedModel || s.loop.model || "未配置")}</p> <p>定时巡查需单独启用。本页只读取状态。</p><div class="row">${btn("sources", "来源与收件")}${!s.demo && s.mode === "运行中" ? btn("scan", "检查已配置来源") : ""}${btn("refresh", "刷新记录")}</div>`,
     );
   }
@@ -788,7 +819,7 @@ function action(op, id) {
           ? "停止全部任务并撤销未用授权？已发邮件无法撤回。"
           : id === "未启用"
             ? "解除停止？不会启动搜岗或自动恢复任务。"
-            : id + "全面搜岗？暂停将撤销未用投递授权，单岗跟进不受影响。",
+            : id + "全面搜岗？暂停将撤销未用投递授权，单岗跟进和每日搜索不受影响。",
       )
     )
       api(op, { mode: id });

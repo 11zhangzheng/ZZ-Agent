@@ -1,3 +1,6 @@
+import { controlDaily, dailyRunner, tickDaily } from "./daily.ts";
+import { BaiduSearchProvider, SearchQuota } from "./baidu.ts";
+import { directory } from "./discovery.ts";
 import { assistant, assistantOps } from "./assistant.ts";
 import { cloudProvider, credential, endpointURL, listModels, validateStep } from "./model.ts";
 import { createTask, command, runTask, pauseTasks, tickTasks, attachTask } from "./loop.ts";
@@ -90,51 +93,85 @@ if (demo)
     }
   });
 const rt = runtime(dir, demo);
-const assist = assistant(db, rt);
+const jobsSearch = demo || rt.disabled ? undefined : directory();
+const searchKey = process.env.BAIDU_API_KEY || process.env.QIANFAN_API_KEY;
+const webSearch =
+  jobsEnabled() && searchKey
+    ? new BaiduSearchProvider(searchKey, new SearchQuota(process.env.ZZ_SEARCH_QUOTA_HOME || dir))
+    : undefined;
+function jobsEnabled() {
+  return !demo && !rt.disabled && process.env.ZZ_SEARCH_DISABLED !== "1";
+}
+const dailySearch = dailyRunner(webSearch, jobsSearch);
+let testingSearch = false;
+const assist = assistant(db, rt, inspectListing, jobsSearch, webSearch);
 let testing = false;
 let connection: { endpoint: string; apiKey: string; model: string } | undefined;
 const previews = new Map<string, { at: number; row: Awaited<ReturnType<typeof inspectListing>> }>();
 function loopInfo(s: ReturnType<Ledger["read"]>) {
   return {
     chat: rt.provider?.chat?.info,
+    boards: jobsSearch?.boards,
+    webSearch: webSearch?.name,
+    baidu: webSearch?.status() ?? { state: jobsEnabled() ? "未配置 BAIDU_API_KEY" : "已停用" },
     lastTick: s.lastTick,
     endpoint: connection?.endpoint ?? "",
     selectedModel: connection?.model ?? "",
     model: rt.provider?.id ?? "",
     disabled: !!rt.disabled,
     sample: demo ? demoURL : undefined,
-    tasks: (s.tasks ?? []).map((t) => ({
-      id: t.id,
-      version: t.version,
-      watch: t.watch && {
-        conversationId: t.watch.conversationId,
-        needsReview: t.watch.needsReview,
-        configured: t.watch.configured,
-        confirmedAt: t.watch.confirmedAt,
-        events: t.watch.events,
-        url: t.url,
-        code: t.approved?.code,
-      },
-      phase: t.phase,
-      reason: t.reason,
-      question: t.question,
-      intent: t.intent,
-      provider: t.provider,
-      title:
-        s.jobs.find((j) => j.id === t.job)?.title ||
-        t.evidence[0]?.title ||
-        t.localNote?.company ||
-        t.approved?.company ||
-        new URL(t.url).hostname,
-      updated: t.updated,
-      next: t.next,
-      expires: t.lease?.until,
-      reads: t.reads,
-      calls: t.calls,
-      evidence: t.evidence,
-      quote: t.quote,
-      trace: t.trace,
-    })),
+    tasks: [
+      ...(s.daily ?? []).map((t) => ({
+        id: t.id,
+        version: t.version,
+        phase: t.phase,
+        next: t.next,
+        reason: t.reason,
+        title: "每日 · " + t.title,
+        watch: { events: t.events, confirmedAt: t.confirmedAt },
+        daily: {
+          days: t.days,
+          boards: t.boards,
+          until: t.until,
+          lastAttempt: t.lastAttempt,
+          success: t.success,
+          results: t.results,
+          runs: t.runs,
+        },
+      })),
+      ...(s.tasks ?? []).map((t) => ({
+        id: t.id,
+        version: t.version,
+        watch: t.watch && {
+          conversationId: t.watch.conversationId,
+          needsReview: t.watch.needsReview,
+          configured: t.watch.configured,
+          confirmedAt: t.watch.confirmedAt,
+          events: t.watch.events,
+          url: t.url,
+          code: t.approved?.code,
+        },
+        phase: t.phase,
+        reason: t.reason,
+        question: t.question,
+        intent: t.intent,
+        provider: t.provider,
+        title:
+          s.jobs.find((j) => j.id === t.job)?.title ||
+          t.evidence[0]?.title ||
+          t.localNote?.company ||
+          t.approved?.company ||
+          new URL(t.url).hostname,
+        updated: t.updated,
+        next: t.next,
+        expires: t.lease?.until,
+        reads: t.reads,
+        calls: t.calls,
+        evidence: t.evidence,
+        quote: t.quote,
+        trace: t.trace,
+      })),
+    ],
   };
 }
 function homepage(result: unknown) {
@@ -165,6 +202,7 @@ function view() {
     now = Date.now();
   return {
     ...s,
+    daily: undefined,
     tasks: undefined,
     loop: loopInfo(s),
     demo,
@@ -184,6 +222,23 @@ async function action(x: Record<string, unknown>) {
   const now = Date.now(),
     op = x.op;
   if (op === "read" || op === "today") return;
+  if (op === "dailyControl") {
+    check(!demo && (x.action !== "resume" || webSearch), "请先配置百度搜索");
+    return db.change((s) => controlDaily(s, x.id, x.version, x.action, Date.now()));
+  }
+  if (op === "testSearch") {
+    check(
+      webSearch && !testingSearch && x.confirmed === true && db.read().mode !== "停止",
+      "请检查搜索配置、授权和停止状态",
+    );
+    testingSearch = true;
+    try {
+      await webSearch.search("百度智能云千帆", AbortSignal.timeout(12000));
+    } finally {
+      testingSearch = false;
+    }
+    return webSearch.status();
+  }
   if (assistantOps.includes(String(op))) {
     check(!demo, "离线演练不连接模型");
     return assist(x);
@@ -315,7 +370,7 @@ async function action(x: Record<string, unknown>) {
     return;
   }
   return db.change((s) => {
-    check(s.revision === x.revision, "记录已变化，请刷新重看");
+    check((op === "mode" && x.mode === "停止") || s.revision === x.revision, "记录已变化，请刷新重看");
     if (op === "saveLink") return saveLink(s, x.text, now);
     if (op === "completeLink") {
       const r = completeLink(s, x, now);
@@ -347,6 +402,9 @@ async function action(x: Record<string, unknown>) {
       if (mode === "运行中" && (!s.end || s.mode === "停止")) s.end = month(now);
       s.mode = mode;
       if (mode !== "运行中") pauseTasks(s);
+      if (mode === "停止")
+        for (const t of s.daily ?? [])
+          if (!["done", "cancelled", "paused"].includes(t.phase)) controlDaily(s, t.id, t.version, "pause", now);
       if (mode !== "运行中") for (const j of s.jobs) if (j.approval) log(j, now, "撤销授权");
       return;
     }
@@ -405,6 +463,8 @@ if (process.argv.includes("--tick")) {
   const events = db.read().mode === "运行中" ? await scan(db, dir, fetch, Date.now(), "周期入口") : [];
   try {
     await tickTasks(db, rt);
+    // A worker without the search key can relay events but must not consume the server's daily slot.
+    if (webSearch) await tickDaily(db, dailySearch);
   } catch (error) {
     db.change((s) => {
       s.lastTick = { at: Date.now(), disabled: !!rt.disabled, failed: true };
@@ -421,6 +481,15 @@ if (process.argv.includes("--tick")) {
         for (const e of t.watch.events) {
           if (e.seen || s.notified.includes(e.id)) continue;
           events.push({ id: e.id, job: "", label: "单岗跟进有新动态" });
+          s.notified.push(e.id);
+        }
+      }
+    if (s.mode !== "停止" && jobsEnabled())
+      for (const t of s.daily ?? []) {
+        if (t.phase === "cancelled" || t.phase === "paused") continue;
+        for (const e of t.events) {
+          if (e.seen || s.notified.includes(e.id)) continue;
+          events.push({ id: e.id, job: "", label: "每日搜岗有新动态" });
           s.notified.push(e.id);
         }
       }
@@ -497,6 +566,7 @@ if (process.argv.includes("--tick")) {
       res.setHeader("Content-Type", "application/json");
       if (
         assistantOps.includes(input.op) ||
+        input.op === "testSearch" ||
         input.op === "chat" ||
         input.op === "models" ||
         input.op === "inspectListing" ||
@@ -515,6 +585,11 @@ if (process.argv.includes("--tick")) {
       );
     }
   });
+  if (jobsEnabled()) {
+    const wake = () => tickDaily(db, dailySearch).catch(() => console.error("每日搜索中断，请查看任务状态"));
+    setInterval(wake, 60000).unref();
+    void wake();
+  }
   server.listen(0, "127.0.0.1", () => {
     const a = server.address();
     check(a && typeof a !== "string");

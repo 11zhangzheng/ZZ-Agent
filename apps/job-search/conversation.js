@@ -5,10 +5,12 @@ const taskInput = $("#task"),
 let talkPosition = 0,
   conversation = crypto.randomUUID(),
   consent = "",
+  publicWeb = false,
   historyPairs = [],
   pending = false,
   lastResult;
 function updateView(next) {
+  if (next.mode === "停止") publicWeb = false;
   if (consent && consent !== next.loop?.chat?.id) clearChat();
   s = next;
 }
@@ -160,6 +162,7 @@ function clearChat() {
   conversation = crypto.randomUUID();
   historyPairs = [];
   consent = "";
+  publicWeb = false;
   lastResult = undefined;
   log.replaceChildren();
   taskInput.value = "";
@@ -319,6 +322,138 @@ function displayResult(result, card) {
     }
   });
 }
+function searchLink(item) {
+  return `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${icon("link")} ${esc(new URL(item.url).pathname.slice(1))}</a>`;
+}
+function searchPrompt(plan, card) {
+  lastResult = undefined;
+  const { keyword, city, internship } = plan.query;
+  card.classList.add("discovery");
+  card.innerHTML = `<b>搜索公开招聘页</b><p>${esc(keyword)} · ${esc(city || "不限地点")}${internship ? " · 本机筛选实习" : ""}</p>
+  <small>向 SmartRecruiters 发送上方关键词和城市，搜索 ${esc(plan.boards.join("、"))} 的公开岗位。每家最多取前 20 条，展示最多 5 条线索，详情由你确认后读取。</small>
+  <small>仅搜索这一次，不创建定时任务。卡片 10 分钟内有效。</small>`;
+  const cancel = async () => {
+    if (await perform("正在结束…", () => call("dismiss", { token: plan.token })))
+      card.textContent = "已取消，未读取岗位详情。";
+  };
+  button(
+    card,
+    "确认搜索",
+    async () => {
+      const result = await perform("正在搜索企业公开岗位…", () =>
+        call("searchJobs", { token: plan.token, authorized: true }),
+      );
+      if (!result) return;
+      const { candidates, failed, limited } = result;
+      const warning =
+        (failed.length ? "未能搜索 " + failed.join("、") + "。" : "") + (limited ? "只展示部分线索。" : "");
+      if (!candidates.length) {
+        card.textContent =
+          warning +
+          (failed.length === plan.boards.length
+            ? "本次搜索失败，请稍后重试。"
+            : "已搜索的企业列表中未找到可展示的公开线索。");
+        return;
+      }
+      card.innerHTML = `<b>找到 ${candidates.length} 条线索，尚未核实</b>
+      <small>${esc(warning)}请勾选允许本机读取的公开页面。使用隔离的 Chrome 阅读网页副本，不携带登录信息，不向模型发送原文。</small>`;
+      candidates.forEach((item, i) => {
+        card.insertAdjacentHTML(
+          "beforeend",
+          `<div class="leadRow"><label><input type="checkbox" value="${i}"> ${esc(item.company)} · ${esc(item.title)}</label>
+      <small>${esc([item.city, item.employment].filter(Boolean).join(" · "))}</small>${searchLink(item)}</div>`,
+        );
+      });
+      button(
+        card,
+        "读取所选页面",
+        async () => {
+          const selected = [...card.querySelectorAll("input:checked")].map((el) => Number(el.value));
+          if (!selected.length) return notify("请先勾选允许读取的岗位");
+          const boxes = card.querySelectorAll("input");
+          boxes.forEach((el) => (el.disabled = true));
+          const pages = await perform("正在核对 " + selected.length + " 个公开页面…", () =>
+            call("readJobs", { token: plan.token, authorized: true, selected }),
+          );
+          boxes.forEach((el) => (el.disabled = false));
+          if (!pages) return;
+          const reviews = pages.reviews;
+          const matches = reviews.filter(({ summary: s }) => s && !s.issues.length && s.status !== "已结束");
+          const failures = reviews.filter((item) => item.error).length;
+          card.innerHTML = `<b>${matches.length ? matches.length + " 条符合检索条件，请核对招聘状态" : failures === reviews.length ? "未能核实所选岗位" : "已核对的页面中暂无确定匹配"}</b>
+      <small>${esc(warning)}已读取 ${reviews.length - failures} 页${failures ? "，另有 " + failures + " 页未核实" : ""}。仅核对所选来源，未启动持续跟进。</small>`;
+          const skipped = candidates.filter((_, i) => !selected.includes(i));
+          const rest = reviews.filter((item) => !matches.includes(item));
+          for (const item of matches) showReview(card, item);
+          if (rest.length || skipped.length) {
+            const details = document.createElement("details");
+            details.open = !matches.length;
+            details.innerHTML = "<summary>其他线索、已结束或未核实（" + (rest.length + skipped.length) + "）</summary>";
+            for (const item of rest) showReview(details, item);
+            for (const candidate of skipped) showReview(details, { candidate, error: "未授权读取" });
+            card.append(details);
+          }
+          card.parentElement.scrollIntoView({ block: "start" });
+        },
+        true,
+      );
+      button(card, "取消", cancel);
+      card.parentElement.scrollIntoView({ block: "start" });
+    },
+    true,
+  );
+  button(card, "取消", cancel);
+}
+function showReview(parent, { summary: s, error, candidate, jd, token }) {
+  const node = document.createElement("div");
+  node.className = "leadRow";
+  parent.append(node);
+  const item = s || candidate;
+  node.innerHTML = `<strong>${esc(item.company)} · ${esc(item.title)}</strong>`;
+  if (!s) {
+    node.insertAdjacentHTML("beforeend", `<small>${esc(error)} · 仅搜索线索</small>${searchLink(item)}`);
+    return;
+  }
+  node.insertAdjacentHTML(
+    "beforeend",
+    `<p>${esc([s.status, s.conflict || s.city, s.employment || (s.internship ? "实习" : "性质待核实")].join(" · "))}</p>
+    ${s.issues.length ? "<small>" + esc(s.issues.join("、")) + "</small>" : ""}
+    <small>${s.schedule ? "到岗原文 · " + esc(s.schedule) : "每周到岗天数待核实"}</small>
+    ${s.excerpt ? "<blockquote>" + esc(s.excerpt) + "</blockquote>" : ""}
+    <small>${s.notice ? "页面显示「" + esc(s.notice) + "」 · " : ""}${s.deadline ? "截止 " + dt(s.deadline) + " · " : ""}读取于 ${dt(s.at)}（北京时间）</small>
+    ${searchLink(s)}`,
+  );
+  if (token)
+    button(node, "核对原文与跟进选项", () => {
+      const card = line("queryCard");
+      selectPassages({ token }, card, { ...s, jd });
+      card.parentElement.scrollIntoView({ block: "start" });
+    });
+}
+function selectPassages(plan, card, row) {
+  card.innerHTML = `<b>${esc(row.company)} · ${esc(row.title)}</b><p>勾选原文后，本机会再次读取该页并核对摘录。请避开联系方式和隐私。摘录不会发送给模型。</p><div class="passages"></div>`;
+  const parts = row.jd
+    .split(/[。；\n]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 4 && p.length <= 1600);
+  for (const p of parts) {
+    const label = document.createElement("label");
+    label.innerHTML = '<input type="checkbox"> ' + esc(p);
+    card.querySelector(".passages").append(label);
+  }
+  if (!parts.length) card.append("没有可核实的短句，请手动核对。");
+  else
+    button(
+      card,
+      "核对选中摘录",
+      () =>
+        lookup(plan, card, {
+          reviewed: true,
+          passages: [...card.querySelectorAll("input")].flatMap((input, i) => (input.checked ? [parts[i]] : [])),
+        }),
+      true,
+    );
+}
 async function lookup(plan, card, fields = {}) {
   const result = await perform(plan.cached ? "正在核对本轮引用…" : "正在核对公开岗位…", () =>
     call("lookup", { token: plan.token, ...fields }),
@@ -328,31 +463,109 @@ async function lookup(plan, card, fields = {}) {
     return;
   }
   if (result.kind === "select") {
-    const row = result.row;
-    card.innerHTML = `<b>${esc(row.company)} · ${esc(row.title)}</b><p>勾选公开职责与要求供本机复核，避免联系方式和隐私。摘录不会发送给模型。</p><div class="passages"></div>`;
-    const parts = row.jd
-      .split(/[。；\n]+/)
-      .map((p) => p.trim())
-      .filter((p) => p.length >= 4 && p.length <= 1600);
-    for (const p of parts) {
-      const label = document.createElement("label");
-      label.innerHTML = '<input type="checkbox"> ' + esc(p);
-      card.querySelector(".passages").append(label);
-    }
-    if (!parts.length) card.append("没有可核实的短句，请手动核对。");
-    else
-      button(
-        card,
-        "核对选中摘录",
-        () =>
-          lookup(plan, card, {
-            reviewed: true,
-            passages: [...card.querySelectorAll("input")].flatMap((input, i) => (input.checked ? [parts[i]] : [])),
-          }),
-        true,
-      );
+    selectPassages(plan, card, result.row);
   } else displayResult(result, card);
   bottom();
+}
+function dailyScope(plan) {
+  return (
+    (plan.days ? "仅收录注明每周天数的岗位。" : "未注明天数的岗位也会收录。") +
+    "千帆标准版、百度校园招聘" +
+    (plan.boards.length ? "、SmartRecruiters（" + plan.boards.join("、") + "）" : "") +
+    "。每天最多 1 次千帆查询和 8 次详情读取，可能产生费用。不调用模型，不投递或发信。"
+  );
+}
+function dailyPanel(t) {
+  const d = t.daily;
+  const ended = ["done", "cancelled"].includes(t.phase);
+  const controls = [];
+  if (!ended) {
+    if (t.phase !== "paused") controls.push(btn("dailyPause", "暂停", t.id));
+    else if (s.mode !== "停止" && s.loop.webSearch && Date.now() < d.until)
+      controls.push(btn("dailyResume", "恢复", t.id, "primary"));
+    controls.push(btn("dailyCancel", "取消任务", t.id, "danger"));
+  }
+  if (t.watch.events.some((e) => !e.seen)) controls.push(btn("markSeen", "标为已读", t.id));
+  show(
+    "每日搜岗 · " + phaseLabel[t.phase],
+    `<h3>${esc(t.title)}</h3>
+    <div class="loopHint">${esc(t.reason)}
+    <p>${t.next && t.phase !== "running" ? (t.next <= Date.now() ? "计划已到期 " : "下次计划 ") + dt(t.next) : t.phase === "running" ? "本轮执行中" : "暂无下次计划"} · 北京时间</p>
+    <small>${ended ? "授权已结束，仅保留历史记录" : (s.mode === "停止" ? "已紧急停止" : !s.loop.webSearch ? "本机搜索配置不可用" : "本机服务运行时检查，离线期间不能保证覆盖") + " · 授权至 " + dt(d.until)}</small></div>
+    <div class="row">${controls.join("")}</div>
+    <details><summary>授权范围与记录</summary><p>仅按卡片中的条件搜索，其他要求不会自动沿用。${esc(dailyScope(d))}</p>
+    <p>确认于 ${dt(t.watch.confirmedAt)} · 更改筛选条件请取消后重新委托。</p></details>
+    <h3>岗位记录 · ${d.results.length}</h3>
+    <div class="discovery">${d.results.map((r) => sourceRow(r, r.at > t.watch.confirmedAt ? "后续发现 · " : "初次查询 · ")).join("") || "<p>暂无已核实岗位</p>"}</div>
+    <h3>任务动态</h3>
+    ${t.watch.events
+      .slice()
+      .reverse()
+      .map((e) => "<p>" + (e.seen ? "" : "● ") + esc(e.text) + " · " + dt(e.at) + "</p>")
+      .join("")}
+    <small>最近尝试 ${d.lastAttempt ? dt(d.lastAttempt) : "尚未执行"} · 最近成功 ${d.success ? dt(d.success) : "暂无"}</small>
+    ${d.runs.map((r) => `<details><summary>${dt(r.at)} · ${esc(r.summary)}</summary>${executionLog(r.log)}</details>`).join("")}`,
+  );
+  modal.classList.add("drawer");
+}
+function offerDaily(card, result) {
+  const { token, daily } = result;
+  const choice = document.createElement("div");
+  choice.className = "choice";
+  choice.innerHTML = `<div class="choiceHead"><span class="calendar">${icon("cal")}</span><div>
+    <b>每日搜岗 · ${esc(daily.title)}</b><p>北京时间每天 09:00 · 持续 30 天</p>
+    <p>发现新岗位或遇到阻塞时提醒你。</p></div></div>
+    <small>仅按卡片中的条件搜索，其他要求不会自动沿用。${esc(dailyScope(daily))}</small>
+    <small>关闭对话后授权仍有效，需保持本机服务运行或另配巡查。可随时暂停或取消。</small>`;
+  card.prepend(choice);
+  button(
+    choice,
+    "确认每日搜索",
+    async () => {
+      const receipt = await perform("正在保存每日任务…", () => call("confirmDaily", { token, confirmed: true }));
+      if (!receipt) return;
+      choice.classList.add("decided");
+      choice.innerHTML = `<b>每日搜岗 · ${esc(daily.title)}</b><p data-watch="${esc(receipt.task)}">已保存每日任务</p>${btn("task", "查看任务与证据", receipt.task, "link")}`;
+      await api(home ? "today" : "read");
+    },
+    true,
+  );
+  button(choice, "仅查这次", async () => {
+    if (await perform("正在结束查询…", () => call("dismiss", { token }))) choice.textContent = "仅查这次，未新增任务。";
+  });
+}
+function executionLog(log) {
+  return log
+    .map((e) => `<small>${esc(dt(e.at))} · ${esc(e.action)} · ${esc(e.target)} · ${esc(e.outcome)}</small>`)
+    .join("");
+}
+function sourceRow(source, label = "") {
+  return `<div class="leadRow"><strong>${esc(source.title)}</strong>
+    ${source.facts ? "<p>" + esc(source.facts.join(" · ")) + "</p>" : ""}
+    <blockquote>${esc(source.quote)}</blockquote>
+    <small>${label}核实于 ${dt(source.at)}（北京时间）</small>
+    <a target="_blank" rel="noopener noreferrer" href="${esc(source.url)}">${icon("link")} ${esc(new URL(source.url).hostname)} · 查看原文</a></div>`;
+}
+function showWeb(result) {
+  lastResult = undefined;
+  const card = line("queryCard");
+  card.classList.add("discovery");
+  const { sources, discovered, attempted, log } = result;
+  card.innerHTML = `<b>${sources.length ? "已核实 " + sources.length + " 个来源" : "本次未取得符合条件的可核实结果"}</b>
+    <small>发现 ${discovered} 条线索 · 尝试读取 ${attempted} 页${result.daily ? "" : " · 仅本次查询"}</small>`;
+  if (result.answer) {
+    const paragraph = document.createElement("p");
+    paragraph.textContent = result.answer;
+    card.append(paragraph);
+  }
+  for (const source of sources) card.insertAdjacentHTML("beforeend", sourceRow(source));
+  if (result.daily) offerDaily(card, result);
+  card.insertAdjacentHTML(
+    "beforeend",
+    `<details ${!sources.length ? "open" : ""}><summary>搜索范围与执行记录</summary>
+   ${executionLog(log)}</details>`,
+  );
+  card.parentElement.scrollIntoView({ block: "start" });
 }
 async function sendChat(question, connection, preview) {
   if (pending || connection !== s.loop.chat?.id) return;
@@ -362,9 +575,10 @@ async function sendChat(question, connection, preview) {
   taskInput.style.height = "";
   line("question").textContent = question;
   bottom();
-  const result = await perform("正在理解请求…", () =>
+  const result = await perform(publicWeb ? "正在处理请求，可按授权检索和核对公开页面…" : "正在理解请求…", () =>
     call("assist", {
       scope: "assist-v1",
+      publicWeb,
       confirmed: true,
       question,
       preview,
@@ -374,6 +588,16 @@ async function sendChat(question, connection, preview) {
   );
   if (!result) {
     if (current === conversation) taskInput.value = question;
+    return;
+  }
+  if (result.kind === "web") {
+    api("today", {}, true);
+    showWeb(result);
+    if (!result.daily && /每天|每日|天天/.test(question) && /实习/.test(question))
+      setStatus(
+        "仅完成本次请求，未创建每日任务。请确认已连接千帆，并指定一个城市和一个实习方向，暂不支持自定义时间或天数上限。",
+        true,
+      );
     return;
   }
   if (result.kind === "answer") {
@@ -387,7 +611,8 @@ async function sendChat(question, connection, preview) {
   } else {
     const card = line("queryCard");
     card.dataset.turn = result.turnId;
-    if (result.url) {
+    if (result.kind === "search") searchPrompt(result, card);
+    else if (result.url) {
       card.innerHTML = `<b>允许本机读取此公开招聘页？</b><p>${esc(result.url)}</p><small>不携带登录信息。请勿授权含私人信息或凭据的地址。</small><br>`;
       button(card, "允许读取", () => lookup(result, card, { authorized: true }), true);
     } else if (result.choices) {
@@ -416,15 +641,27 @@ $("#composer").onsubmit = async (e) => {
     if (!safe) return;
     preview = safe.question;
   }
-  if (consent === info.id && !preview) return sendChat(question, info.id);
+  const dailyRequest =
+    /每天|每日|天天/.test(question) && /实习/.test(question) && /查|找|搜|寻|看看|推荐/.test(question);
+  if (consent === info.id && !preview && !(dailyRequest && !publicWeb && s.loop.webSearch))
+    return sendChat(question, info.id);
+  const canSearch = !info.textOnly && (s.loop.webSearch || s.loop.boards) && s.mode !== "停止";
   show(
     "发送给当前模型？",
     `<strong>${esc(info.model)}</strong> · ${esc(info.origin)}
  <pre id="chatPreview">${esc(preview || question)}</pre>
+ ${dailyRequest ? "<p>" + (canSearch && s.loop.webSearch ? "请勾选联网授权以先查一次。之后可单独确认每日搜索。" : "当前无法创建每日搜索，请核对模型的工具支持、百度搜索配置和停止状态。") + "</p>" : ""}
  <p>本页提问及最近最多三轮普通问答将发送给该服务，可能产生费用。请勿输入隐私或凭据。</p>
- <p>模型每轮可选择一次只读岗位查询。本机仅自动读取已获准的来源，新链接单独确认。链接、摘录、简历和台账不会附送。持续跟进需要另行确认。</p>`,
+ ${
+   canSearch
+     ? `<label><input type="checkbox" name="publicWeb" ${publicWeb ? "checked" : ""}> 允许本对话按需联网核实公开信息</label>
+ <p class="muted">${s.loop.webSearch ? "百度千帆可搜索公开网页，查实习时也会检索百度校园招聘。" : ""}${s.loop.boards ? "SmartRecruiters 仅搜索已配置的企业岗位。" : ""}每次最多 3 轮搜索、8 个页面、8 次模型调用，可能产生费用。允许调整关键词、读取搜索结果及你提供的公开链接，并向当前模型发送标题与公开摘录。新对话撤销本次联网授权，已确认的任务不受影响。</p>`
+     : ""
+ }
+ <p>未授权时只核查已批准的来源，新链接单独确认。不会附送简历或台账。持续跟进需另行确认。</p>`,
     "确认并发送",
-    () => {
+    (data) => {
+      publicWeb = !!canSearch && data.publicWeb === "on";
       modal.close();
       sendChat(question, info.id, preview);
     },

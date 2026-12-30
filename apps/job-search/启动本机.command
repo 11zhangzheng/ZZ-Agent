@@ -2,4 +2,4 @@
 set -eu
 cd "$(dirname "$0")"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-exec node main.ts --open
+exec node --env-file-if-exists="$HOME/.zz-agent-jobs/search.env" main.ts --open

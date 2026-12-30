@@ -1182,7 +1182,7 @@ main:not(.empty) #welcome {
 .finding {
   margin: var(--space) 0 calc(var(--space) + 4px);
 }
-.verified .choice {
+:is(.verified, .discovery) .choice {
   max-width: 100%;
   width: clamp(408px, 31vw, 500px);
   border-radius: var(--r-card);
@@ -1459,7 +1459,7 @@ main:not(.empty) #welcome {
   .choice:not(.decided) button {
     margin-top: 12px;
   }
-  .verified .choice {
+  :is(.verified, .discovery) .choice {
     padding: 14px;
   }
   .verified .evidence {
@@ -1545,4 +1545,42 @@ main:not(.empty) #welcome {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
+}
+
+.discovery small,
+.discovery a {
+  display: block;
+  margin-block: var(--space-xs);
+  font-size: var(--caption);
+  color: var(--dim);
+}
+.discovery a {
+  width: fit-content;
+  overflow-wrap: anywhere;
+  text-underline-offset: 0.2em;
+}
+.discovery .leadRow {
+  padding-block: var(--space-sm);
+  border-top: 1px solid var(--line);
+  margin-top: var(--space-sm);
+  overflow-wrap: anywhere;
+}
+.discovery label {
+  cursor: pointer;
+  color: var(--ink);
+  font-size: inherit;
+}
+.discovery input[type="checkbox"] {
+  width: 1em;
+  height: 1em;
+  margin: 0 0.3em 0 0;
+  vertical-align: middle;
+}
+.discovery blockquote {
+  font-size: var(--caption);
+}
+
+.discovery .choice {
+  width: 100%;
+  margin-bottom: var(--space);
 }

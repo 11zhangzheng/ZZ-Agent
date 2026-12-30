@@ -1,3 +1,7 @@
+import { dailyPlan, saveDaily, type Daily } from "./daily.ts";
+import { review, searchBoards, searchQuery, type Candidate, type Query, type Directory } from "./discovery.ts";
+import { webScope } from "./web-jobs.ts";
+import type { SearchProvider } from "./search-provider.ts";
 import { randomUUID } from "node:crypto";
 import { check, digest, str, type Ledger } from "./cases.ts";
 import { follow } from "./loop.ts";
@@ -22,12 +26,14 @@ type Turn = {
   offer: boolean;
   url?: string;
   choices?: PublicSource[];
+  search?: { query: Query; candidates?: Candidate[] };
   source?: PublicSource;
   row?: Awaited<ReturnType<typeof inspectListing>>;
   configured: boolean;
   evidence?: Evidence;
   previous?: Evidence;
   replace?: string;
+  daily?: { plan: NonNullable<ReturnType<typeof dailyPlan>>; baseline: Daily["results"] };
   busy?: boolean;
 };
 type Input = Record<string, unknown>;
@@ -45,9 +51,27 @@ export function prepareQuestion(value: unknown) {
   const question = raw.replace(/https?:\/\/[^\s，。！；、【】「」“”<>"']+/i, "[本机链接]");
   return { question, url };
 }
-export const assistantOps = ["assist", "previewQuestion", "lookup", "confirmFollow", "dismiss", "clearTurns", "seen"];
-export function assistant(db: Ledger, rt: Runtime, inspect = inspectListing) {
+export const assistantOps = [
+  "assist",
+  "searchJobs",
+  "readJobs",
+  "previewQuestion",
+  "lookup",
+  "confirmDaily",
+  "confirmFollow",
+  "dismiss",
+  "clearTurns",
+  "seen",
+];
+export function assistant(
+  db: Ledger,
+  rt: Runtime,
+  inspect = inspectListing,
+  directory?: Directory,
+  provider?: SearchProvider,
+) {
   const turns = new Map<string, Turn>();
+  const running = new Map<string, string>();
   function valid(t: Turn) {
     const s = db.read();
     check(
@@ -60,7 +84,8 @@ export function assistant(db: Ledger, rt: Runtime, inspect = inspectListing) {
     const op = x.op;
     if (op === "seen") {
       db.change((s) => {
-        const events = s.tasks?.find((t) => t.id === x.id)?.watch?.events;
+        const events =
+          s.tasks?.find((t) => t.id === x.id)?.watch?.events ?? s.daily?.find((t) => t.id === x.id)?.events;
         check(events && Array.isArray(x.events));
         for (const e of events) if (x.events.includes(e.id)) e.seen = true;
       });
@@ -70,7 +95,10 @@ export function assistant(db: Ledger, rt: Runtime, inspect = inspectListing) {
     check(conversation && /^[a-zA-Z0-9-]+$/.test(conversation));
     for (const [id, t] of turns)
       if (t.expires <= Date.now() || (op === "clearTurns" && t.conversation === conversation)) turns.delete(id);
-    if (op === "clearTurns") return {};
+    if (op === "clearTurns") {
+      running.delete(conversation);
+      return {};
+    }
     const chat = rt.provider?.chat;
     check(chat && !rt.disabled, "请先连接云端模型");
     const connection = chat.info.id;
@@ -85,9 +113,57 @@ export function assistant(db: Ledger, rt: Runtime, inspect = inspectListing) {
           ? previous
           : undefined;
       const start = db.read();
-      const result = await chat.assist({ ...x, question }, url ? "@link" : last ? "@last" : "无");
-      check(rt.provider?.chat === chat, expired);
+      const requestId = randomUUID();
+      const validate = () => {
+        const current = db.read();
+        check(running.get(conversation) === requestId && chat === rt.provider?.chat && !rt.disabled, expired);
+        check(
+          start.mode !== "停止" && current.mode !== "停止" && start.stopGeneration === current.stopGeneration,
+          "已紧急停止，联网授权失效",
+        );
+      };
+      const web =
+        x.publicWeb === true && (provider || directory) && start.mode !== "停止"
+          ? webScope(question, provider, directory, validate, url)
+          : undefined;
+      check(!running.has(conversation) && running.size < 4, "请等待当前请求完成");
+      running.set(conversation, requestId);
+      let result;
+      try {
+        result = await chat.assist(
+          { ...x, question },
+          url ? "@link" : last ? "@last" : "无",
+          !!directory && !url && !web,
+          web,
+        );
+        check(running.get(conversation) === requestId && rt.provider?.chat === chat, expired);
+      } finally {
+        if (running.get(conversation) === requestId) running.delete(conversation);
+      }
       if (result.kind === "answer") return result;
+      if (result.kind === "web") {
+        const plan =
+          web?.evidenceOnly && provider?.name === "百度千帆" && !url
+            ? dailyPlan(question, directory?.boards ?? [])
+            : undefined;
+        if (!plan) return result;
+        check(turns.size < 64, "待处理查询过多，请清空对话或稍后再试");
+        const id = randomUUID();
+        const offer: Turn = {
+          id,
+          turnId: requestId,
+          conversation,
+          connection,
+          expires: Date.now() + 600000,
+          generation: start.stopGeneration ?? 0,
+          configured: false,
+          offer: false,
+          daily: { plan, baseline: result.sources },
+        };
+        turns.set(id, offer);
+        valid(offer);
+        return { ...result, daily: plan, token: id };
+      }
       const t: Turn = {
         conversation,
         connection,
@@ -96,8 +172,18 @@ export function assistant(db: Ledger, rt: Runtime, inspect = inspectListing) {
         generation: start.stopGeneration ?? 0,
         expires: Date.now() + 600000,
         configured: true,
-        offer: result.offer,
+        offer: result.kind === "lookup" && result.offer,
       };
+      check(turns.size < 64, "待处理查询过多，请清空对话或稍后再试");
+      check(start.mode !== "停止", "已紧急停止，未读取岗位");
+      if (result.kind === "search") {
+        check(directory && !url, expired);
+        const query = searchQuery(result.query, question);
+        t.search = { query };
+        turns.set(t.id, t);
+        valid(t);
+        return { kind: "search", token: t.id, turnId: t.turnId, query, boards: directory.boards };
+      }
       const target = result.target;
       if (url) {
         check(target === "@link", "查询对象不明确，请确认岗位链接");
@@ -121,8 +207,6 @@ export function assistant(db: Ledger, rt: Runtime, inspect = inspectListing) {
         if (matches.length === 1) t.source = matches[0];
         else t.choices = matches;
       }
-      check(turns.size < 64, "待处理查询过多，请清空对话或稍后再试");
-      check(start.mode !== "停止", "已紧急停止，未读取岗位");
       turns.set(t.id, t);
       valid(t);
       return {
@@ -145,6 +229,84 @@ export function assistant(db: Ledger, rt: Runtime, inspect = inspectListing) {
     check(!t.busy, "当前操作尚未结束");
     t.busy = true;
     try {
+      if (t.daily) {
+        check(op === "confirmDaily" && x.confirmed === true && provider?.name === "百度千帆", expired);
+        const { plan, baseline } = t.daily;
+        return {
+          task: db.change((s) => {
+            check((s.stopGeneration ?? 0) === t.generation, expired);
+            return saveDaily(s, plan, conversation, token, baseline, Date.now());
+          }),
+        };
+      }
+      if (t.search) {
+        check(directory && x.authorized === true, "请先确认此次搜索或读取范围");
+        const { query, candidates } = t.search;
+        if (op === "searchJobs") {
+          check(!candidates, expired);
+          const result = await searchBoards(directory, query);
+          valid(t);
+          t.search.candidates = result.candidates;
+          if (!result.candidates.length) turns.delete(token);
+          return result;
+        }
+        const selected = x.selected;
+        check(
+          op === "readJobs" &&
+            candidates &&
+            Array.isArray(selected) &&
+            selected.length > 0 &&
+            selected.length <= 5 &&
+            new Set(selected).size === selected.length &&
+            selected.every((i) => Number.isInteger(i) && candidates[i]),
+          "请选择本次搜索返回的岗位",
+        );
+        check(turns.size + selected.length <= 64, "待处理查询过多，请清空对话或稍后再试");
+        const results = [];
+        const budget = AbortSignal.timeout(45000);
+        for (const index of selected) {
+          valid(t);
+          const candidate = candidates[index];
+          try {
+            budget.throwIfAborted();
+            const row = await inspect(candidate.url, AbortSignal.any([budget, AbortSignal.timeout(15000)]));
+            valid(t);
+            const summary = review(query, candidate, row, Date.now());
+            results.push({ summary, row });
+          } catch (e) {
+            valid(t);
+            const error =
+              e instanceof Error && e.message.startsWith("未找到本机 Chrome")
+                ? e.message
+                : "未能核实详情、身份或页面访问受限";
+            results.push({ candidate, error });
+          }
+        }
+        valid(t);
+        check(turns.size + results.length <= 64, expired);
+        turns.delete(token);
+        return {
+          reviews: results.map((item) => {
+            if (!item.summary) return { candidate: item.candidate, error: item.error };
+            const { summary, row } = item;
+            if (!summary.canReview) return { summary };
+            const id = randomUUID();
+            turns.set(id, {
+              id,
+              conversation,
+              connection,
+              turnId: t.turnId,
+              expires: t.expires,
+              generation: t.generation,
+              configured: false,
+              offer: true,
+              url: row.url,
+              row,
+            });
+            return { summary, token: id, jd: row.jd };
+          }),
+        };
+      }
       if (op === "lookup") {
         check(!t.evidence, expired);
         if (t.choices) {

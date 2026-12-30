@@ -1,0 +1,87 @@
+{
+  "started": "2026-12-28T15:21:03.277Z",
+  "model": "deepseek-flash",
+  "provider": "百度千帆",
+  "question": "帮我找北京的 Agent 实习，看看每周需要到岗几天",
+  "result": {
+    "kind": "web",
+    "answer": "",
+    "sources": [
+      {
+        "id": 11,
+        "url": "https://talent.baidu.com/jobs/detail/INTERN/397771ff-709c-42f5-9fd7-2e4112e0768d",
+        "title": "百度 · 代码智能体大模型架构实习生（J101404）",
+        "at": 1798471267866,
+        "facts": ["北京", "实习", "实习周期 6 个月以上", "招聘状态待核实"],
+        "quote": "-在读硕士/博士，能保证每周 4 天以上、持续 6 个月以上的实习投入"
+      },
+      {
+        "id": 9,
+        "url": "https://talent.baidu.com/jobs/detail/INTERN/cc0ac454-c10a-4219-8b0b-1f0e73b733cc",
+        "title": "百度 · 智能体项目管理实习生（PMO）（J108007）",
+        "at": 1798471268827,
+        "facts": ["北京", "实习", "实习周期 不少于6个月", "招聘状态待核实"],
+        "quote": "-能保证每周出勤5天以上，实习期不少于6个月"
+      }
+    ],
+    "cited": 2,
+    "log": [
+      {
+        "at": 1798471264501,
+        "action": "过滤",
+        "target": "百度千帆",
+        "outcome": "链接无效或超出公开范围"
+      },
+      {
+        "at": 1798471264501,
+        "action": "过滤",
+        "target": "百度千帆",
+        "outcome": "链接无效或超出公开范围"
+      },
+      {
+        "at": 1798471264501,
+        "action": "过滤",
+        "target": "百度千帆",
+        "outcome": "链接无效或超出公开范围"
+      },
+      {
+        "at": 1798471264502,
+        "action": "搜索",
+        "target": "百度千帆 · 北京 Agent 实习 招聘",
+        "outcome": "返回 10 条，新增 7 条"
+      },
+      {
+        "at": 1798471265076,
+        "action": "搜索",
+        "target": "百度校园招聘 · 北京 Agent 实习 招聘",
+        "outcome": "返回 4 条，新增 4 条 · 实习目录 · 智能体 · 仅首批岗位"
+      },
+      {
+        "at": 1798471266243,
+        "action": "搜索",
+        "target": "SmartRecruiters · 北京 Agent 实习 招聘",
+        "outcome": "返回 2 条，新增 2 条 · BoschGroup 已查询 · RenesasElectronics 已查询 · Grab 已查询"
+      },
+      {
+        "at": 1798471267867,
+        "action": "读取",
+        "target": "#11 talent.baidu.com",
+        "outcome": "已核实来源"
+      },
+      {
+        "at": 1798471268828,
+        "action": "读取",
+        "target": "#9 talent.baidu.com",
+        "outcome": "已核实来源"
+      },
+      {
+        "at": 1798471269610,
+        "action": "读取",
+        "target": "#10 talent.baidu.com",
+        "outcome": "未明确每周到岗要求"
+      }
+    ],
+    "discovered": 13,
+    "attempted": 3
+  }
+}
