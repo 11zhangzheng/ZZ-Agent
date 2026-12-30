@@ -1,4 +1,10 @@
-# Agent Autoloop
+# 小诺
+
+**每一份托付，都有回应。**
+
+小诺 is a conversation-first personal AI assistant that acts on requests and follows up. Run `node apps/job-search/main.ts --open` with Node.js 24+ and connect a Chat Completions provider in Settings. With server-side `BAIDU_API_KEY` and `DEEPSEEK_API_KEY`, opt into bounded web searches and public page reads for the current conversation. A live DeepSeek and Qianfan run verified two Beijing internships found through the supplemental Baidu campus directory. [ZZ-006](docs/ZZ-006.md) adds one-time searches of public SmartRecruiters boards (Bosch Group, Renesas Electronics and Grab by default). Without automatic web consent, approve the directory query and select which postings to read locally with Chrome or Chromium. Confirming a watch authorizes local rechecks of that listing independently of the broader job search. Single-listing checks require a separately running Autoloop worker. [Daily internship searches](docs/ZZ-007.md) run at 09:00 Shanghai time for 30 days after separate confirmation, while the local service or a configured worker is running. New matches appear in the app. See [ZZ-005 setup and verification (Chinese)](docs/ZZ-005.md).
+
+## Agent Autoloop
 
 **Let your command-line agents pick up work and follow it through in the background — staying quiet when they can handle it, and sending you a card only when a decision is yours to make.**
 

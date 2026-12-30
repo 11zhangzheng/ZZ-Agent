@@ -30,7 +30,11 @@ const paths = {
   link: "M10 13a4.7 4.7 0 0 0 6.7 0l4-4a4.7 4.7 0 0 0-6.6-6.6l-2.2 2.2M14 11a4.7 4.7 0 0 0-6.7 0l-4 4a4.7 4.7 0 0 0 6.6 6.6l2.2-2.2",
   next: "M9 5l7 7-7 7",
   star: "M12 1c2 8 3 9 10 11-7 2-8 3-10 11-2-8-3-9-10-11 7-2 8-3 10-11Z",
-  send: "M2 10 22 2l-8 20-3-9ZM11 13 22 2",
+  send: "M3 3.7 21 12 3 20.3 6.5 12 3 3.7ZM6.5 12H14",
+  preview: "M5 3.6Q5 2.3 6.2 3L21 11.3Q22 12 21 12.7L6.2 21Q5 21.7 5 20.4Z",
+  sliders: "M2 7h4m6 0h10M2 17h10m6 0h4M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M18 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+  checked: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M7.5 12l3 3 6.2-6.2",
+  tasks: "M9 4V2h6v2m-8 0h10q4 0 4 4v10q0 4-4 4H7q-4 0-4-4V8q0-4 4-4ZM8 10h8m-8 5 2 2 3-3h3",
   close: "M6 6l12 12M6 18 18 6",
 };
 function icon(k) {
@@ -45,7 +49,8 @@ function icon(k) {
 
 paths.plus = "M12 5v14M5 12h14";
 paths.clock = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2";
-let home = true,
+let talking = true,
+  home = true,
   summary,
   busy = false,
   noticeTimer;
@@ -81,7 +86,7 @@ function problem(error) {
   } else {
     $("#connection").hidden = false;
     $("#connection span").textContent = message;
-    if (home && error instanceof TypeError)
+    if (!talking && home && error instanceof TypeError)
       app.innerHTML = "<h1>检查结果未核实</h1><p>无法连接本机服务，请确认工作台仍在运行。</p>";
   }
 }
@@ -99,12 +104,13 @@ async function api(op, x = {}, background = false) {
     modal.close();
     if (compact) {
       summary = s;
-      drawToday();
-      if (target) {
+      if (talking) renderHome();
+      else drawToday();
+      if (target && !talking) {
         const replacement = [...document.querySelectorAll("[data-op]")].find(
           (b) => b.dataset.op === target.op && b.dataset.id === target.id,
         );
-        (replacement || $("h1")).focus({ preventScroll: true });
+        (replacement || $("#app h1")).focus({ preventScroll: true });
       }
     } else draw();
     const result = next.result;
@@ -128,10 +134,10 @@ async function api(op, x = {}, background = false) {
     if (result?.completed) notify("已加入机会，可在机会中查看筛选结果");
     if (result?.result) notify(result.result);
     if (op === "restore") notify("已恢复待办");
-    if (compact && !background && !modal.open) {
+    if (!talking && compact && !background && !modal.open) {
       $("#scroll").scrollTop = 0;
       if (["review", "defer", "restore", "resolve", "update"].includes(op))
-        ($(".decision") || $("h1"))?.focus({ preventScroll: true });
+        ($(".decision") || $("#app h1"))?.focus({ preventScroll: true });
     }
   } catch (error) {
     problem(error);
@@ -193,6 +199,7 @@ function leadRows(rows) {
 }
 function sidebar() {
   $("#nav").innerHTML = [
+    ["回到对话", "star", "对话"],
     ["今日", "home", "今日"],
     ["机会", "bag", "全部"],
     ["申请", "doc", "申请"],
@@ -231,7 +238,7 @@ function drawToday() {
     html += `<div class="resume warn"><div><strong>${esc(a.name)} · ${esc(a.status)}</strong><div>上次成功：${short(a.success)}。最新变化尚未核实。</div></div>${btn("status", "查看原因", "", "link")}</div>`;
   }
   if (mode !== "运行中" || !summary.sources.length)
-    html += `<div class="resume"><span>${mode !== "运行中" ? "目标" + mode + "，自动检查尚未运行。" : "未配置检查来源，目前仅跟进手动记录。"}</span>${btn("settings", "查看设置", "", "link")}</div>`;
+    html += `<div class="resume"><span>${mode !== "运行中" ? "全面搜岗" + mode + "，独立单岗按各自授权复查。" : "未配置检查来源，目前仅跟进手动记录。"}</span>${btn("settings", "查看设置", "", "link")}</div>`;
   html += later
     .map(
       (d) =>
@@ -256,7 +263,7 @@ function drawToday() {
   const current = work.filter((t) => !["done", "cancelled", "rejected"].includes(t.phase));
   if (work.length) {
     html +=
-      '<div class="between sectionTitle"><h2>单岗核查</h2>' +
+      '<div class="between sectionTitle"><h2>跟进任务</h2>' +
       btn("tasks", "全部任务 · " + work.length, "", "link") +
       "</div>" +
       loopRows((current.length ? current : work).slice(0, 2));
@@ -422,12 +429,12 @@ function modelPanel() {
     );
   if (s.loop.disabled) return show("云端模型", "<p>本机已禁用智能核查。</p>");
   const current = s.loop.selectedModel || s.loop.model;
-  const body = `<div class="loopHint">${current ? "当前连接　" + esc(current) : "尚未设置模型"}<p>文字对话需要兼容 Chat Completions 的服务。岗位核查还需支持工具调用。请核对地址，密钥只发给你选择的服务商。</p></div>
+  const body = `<div class="loopHint">${current ? "当前连接　" + esc(current) : "尚未设置模型"}<p>对话需要兼容 Chat Completions 的服务。查询岗位还需要支持自动工具选择。请核对地址，密钥只发给你选择的服务商。</p></div>
  <label>接口地址<input name="endpoint" type="url" autocomplete="off" required placeholder="https://服务商域名/v1" value="${esc(s.loop.endpoint)}"></label>
  <label>API 密钥<input name="apiKey" ${s.loop.endpoint ? "" : "required"} type="password" autocomplete="new-password" minlength="8" maxlength="2048" placeholder="${s.loop.endpoint ? "留空沿用当前密钥，输入新密钥可替换" : "仅本次启动有效"}"></label>
  <div class="row">${btn("loadModels", "获取可用模型")}<small id="modelStatus" role="status">也可以直接输入模型 ID</small></div>
  <label>调用模型<input list="availableModels" autocomplete="off" name="model" required value="${esc(s.loop.selectedModel)}" placeholder="手动填写或从列表选择" maxlength="128"><datalist id="availableModels"></datalist></label>
- <p class="muted">密钥不写入磁盘。关闭服务后需要重新输入，独立的定时进程无法读取本次会话。切换模型后，旧任务需明确重开。</p>
+ <p class="muted">密钥不写入磁盘。关闭服务后需要重新输入，独立的定时进程无法读取本次会话。独立单岗复查无需模型。旧版智能核查切换模型后需重开。</p>
  ${current ? btn("testModel", "测试当前模型工具调用") + btn("trialLoop", "用虚构岗位试跑") + btn("forgetModel", "移除本次连接", "", "danger") : ""}`;
   show("云端模型", body, "用于本次会话", (x) => api("configureModel", x));
   const reset = () => {
@@ -529,7 +536,7 @@ function loopRows(tasks) {
   return tasks
     .map(
       (t) =>
-        `<button class="compact taskRow" data-op="task" data-id="${esc(t.id)}"><span><strong>${esc(t.title)}</strong><small>${esc(t.reason)}</small></span><span>${phaseLabel[t.phase]} ${icon("next")}</span></button>`,
+        `<button class="compact taskRow" data-op="task" data-id="${esc(t.id)}"><span><strong>${t.watch?.events.some((e) => !e.seen) ? "● " : ""}${esc(t.title)}</strong><small>${esc(t.reason)}</small></span><span>${phaseLabel[t.phase]} ${icon("next")}</span></button>`,
     )
     .join("");
 }
@@ -537,7 +544,7 @@ function taskHistory(t) {
   const evidence = t.evidence
     .map(
       (e) =>
-        `<section><b>${e.id} · ${e.id === "E1" ? "原帖" : "同岗来源"}</b><p>${esc(e.text)}</p><small>${short(e.at)} · ${e.city} · ${e.days ? "每周至少 " + e.days + " 天" : "未核实天数"}${e.deadline ? " · " + short(e.deadline) + " 截止" : ""}</small></section>`,
+        `<section><b>${e.id} · ${e.id === "E1" ? "原帖" : "同岗来源"}</b><p>${esc(e.text)}</p><small>${short(e.at)} · ${esc(e.city)} · ${e.days ? "每周至少 " + e.days + " 天" : "未核实天数"}${e.deadline ? " · " + short(e.deadline) + " 截止" : ""}</small></section>`,
     )
     .join("");
   const trail = t.trace
@@ -599,6 +606,8 @@ function trialLoop() {
 }
 function loopPanel(t) {
   if (!t) return notify("任务已变化，请刷新");
+  if (t.daily) return dailyPanel(t);
+  if (t.watch) return watchPanel(t);
   const canResume = t.phase !== "running" || t.expires <= Date.now();
   const done = ["cancelled", "done", "rejected"].includes(t.phase);
   const questions =
@@ -662,11 +671,67 @@ function capture(value = "") {
   );
   form.elements.text.focus();
 }
+function searchStatus(b) {
+  return `<b>百度千帆搜索 · 标准版</b><p>${esc(b.state)}</p>${b.day ? `<small>今日已用 ${b.today}/40 · 本月已用 ${b.month}/1200（北京时间）</small>` : ""}`;
+}
+async function testSearch() {
+  const panel = $("#baiduStatus");
+  if (!panel || !confirm("向百度千帆搜索「百度智能云千帆」？测试占用 1 次标准版额度。")) return;
+  const button = $("#testSearch");
+  button.disabled = true;
+  panel.textContent = "正在测试百度千帆…";
+  try {
+    s.loop.baidu = await request("testSearch", { confirmed: true });
+  } catch (e) {
+    try {
+      s.loop.baidu = (await request("today")).loop.baidu;
+    } catch {}
+    notify(e.message);
+  } finally {
+    panel.innerHTML = searchStatus(s.loop.baidu);
+    button.disabled = !s.loop.baidu.remaining;
+  }
+}
 function action(op, id) {
+  if (["dailyPause", "dailyResume", "dailyCancel"].includes(op)) {
+    const t = s.loop.tasks.find((t) => t.id === id);
+    if (!t?.daily) return;
+    if (op === "dailyCancel" && !confirm("取消每日搜索？保留已核实的岗位记录。")) return;
+    return api("dailyControl", { id, version: t.version, action: op.slice(5).toLowerCase() });
+  }
+  if (op === "testSearch") return testSearch();
   const j = s.jobs?.find((k) => k.id === id),
     p = s.profile;
   if (op === "back") return modal.close();
+  if (op === "markSeen") return markSeen(id);
+  if (op === "resumeChat") return resumeChat(id);
+  if ((op === "go" && id === "对话") || op === "newChat") {
+    if (op === "newChat") clearChat();
+    modal.close();
+    talking = home = true;
+    renderHome();
+    $("#scroll").scrollTop = op === "newChat" ? 0 : talkPosition;
+    taskInput.focus({ preventScroll: true });
+    return api("today");
+  }
+  if (op === "capabilities")
+    return show(
+      "小诺 · 演示预览",
+      `<p class="muted">以下为使用示例，不会调用模型或创建任务。</p>
+      <div class="loopHint"><b>你</b><p>帮我核对这个岗位，有变化就告诉我。</p>
+      <b>小诺</b><p>请发来企业官网的公开岗位链接，或提供已配置的岗位编号。</p></div>
+      <p>小诺会展示核实到的条件和来源。只有你确认跟进后，才会保存任务。离页复查需要启用本机 Autoloop 周期入口。</p>
+      ${s.loop.boards && !s.loop.chat?.textOnly ? `<div class="loopHint"><b>帮我找北京的 Agent 实习</b><p>连接支持工具的模型后，可搜索 SmartRecruiters 上 ${esc(s.loop.boards.join("、"))} 的公开岗位。先确认搜索条件，再选择允许读取的页面。详情阅读需要本机 Chrome。</p></div>` : ""}
+      <h3>能力与隐私</h3>
+      <p>可以多轮问答。${s.loop.webSearch ? "授权后可以用百度千帆搜索、读取公开页面并调整关键词，由本机核实来源。试试“每天帮我找北京的 Agent 实习”，确认后可持续搜索。" : "目前未配置百度千帆通用搜索。"}不支持自动投递或发信。</p>
+      <p>普通聊天仅在本页保留。已确认的任务与证据保存在本机，新对话不会取消任务。</p>
+      ${btn("modelPanel", "模型设置", "", "link")}`,
+    );
   if (op === "go") {
+    if (talking) talkPosition = $("#scroll").scrollTop;
+    modal.close();
+    talking = false;
+    setPage();
     home = id === "今日";
     filter = "";
     tab = id;
@@ -683,14 +748,21 @@ function action(op, id) {
   if (op === "forgetModel") return api(op);
   if (op === "demoLoop") return delegate("帮我核查这个岗位，适合就持续跟进，先别投。 " + s.loop.sample);
   if (op === "delegate") return delegate(form.elements.text.value);
-  if (op === "tasks") return show("全部核查任务", loopRows(s.loop.tasks));
+  if (op === "tasks")
+    return show(
+      "任务",
+      `<p>单岗复查 · ${esc(scheduleText())}</p>` +
+        (loopRows(s.loop.tasks) || "<p>还没有任务。在对话中查询一个岗位，确认后就会出现在这里。</p>") +
+        btn("go", "求职工作台", "今日", "link"),
+    );
   if (["task", "pauseLoop", "cancelLoop", "retryLoop", "restartLoop"].includes(op)) return taskAction(op, id);
   if (op === "capture") return capture();
   if (op === "settings") {
     return show(
       "设置",
-      `<p>${s.demo ? "演练 · 关闭服务后清空" : s.live ? "本机 · 已开放邮件执行" : "本机 · 外发关闭"} · 目标${esc(s.mode)}</p>
-   <div class="row">${btn("modelPanel", "云端模型", "", "primary")}${btn("profile", "个人资料")}${s.mode === "运行中" ? btn("mode", "暂停", "暂停") : btn("mode", s.mode === "暂停" ? "恢复" : "启用一个月", "运行中")}${btn("mode", "全部停止", "停止", "danger")}</div>
+      `<p>${s.demo ? "演练 · 关闭服务后清空" : s.live ? "本机 · 已开放邮件执行" : "本机 · 外发关闭"} · 全面搜岗${esc(s.mode)}</p><p>单岗跟进和每日搜索独立执行。暂停全面搜岗不影响这两类任务，紧急停止会暂停全部任务。</p>
+   <div class="row">${btn("modelPanel", "云端模型", "", "primary")}${btn("profile", "个人资料")}${s.mode === "停止" ? btn("mode", "解除停止，保持搜岗关闭", "未启用") : s.mode === "运行中" ? btn("mode", "暂停搜岗", "暂停") : btn("mode", s.mode === "暂停" ? "恢复" : "启用一个月", "运行中")}${btn("mode", "紧急停止", "停止", "danger")}</div>
+   <div class="loopHint"><div id="baiduStatus">${searchStatus(s.loop.baidu)}</div><button type="button" data-op="testSearch" id="testSearch" ${s.loop.baidu.remaining && s.mode !== "停止" ? "" : "disabled"}>测试连接</button></div>
    <p class="muted">核查模型　${s.demo ? "离线演练" : esc(s.loop.selectedModel || s.loop.model || "未配置")}</p> <p>定时巡查需单独启用。本页只读取状态。</p><div class="row">${btn("sources", "来源与收件")}${!s.demo && s.mode === "运行中" ? btn("scan", "检查已配置来源") : ""}${btn("refresh", "刷新记录")}</div>`,
     );
   }
@@ -741,7 +813,16 @@ function action(op, id) {
     return;
   }
   if (op === "mode") {
-    if (confirm(id + "求职目标？暂停或停止将撤销未用授权，不会撤回已发邮件。")) api(op, { mode: id });
+    if (
+      confirm(
+        id === "停止"
+          ? "停止全部任务并撤销未用授权？已发邮件无法撤回。"
+          : id === "未启用"
+            ? "解除停止？不会启动搜岗或自动恢复任务。"
+            : id + "全面搜岗？暂停将撤销未用投递授权，单岗跟进和每日搜索不受影响。",
+      )
+    )
+      api(op, { mode: id });
     return;
   }
   if (op === "profile")
@@ -911,146 +992,3 @@ document.addEventListener("click", async (e) => {
     problem(error);
   }
 });
-// This page owns the whole chat session. No transcript goes into the job ledger or browser storage.
-const chatSession = { id: "", turns: [], pending: null };
-const taskInput = $("#task");
-function updateView(next) {
-  if (chatSession.id && chatSession.id !== next.loop?.chat?.id) clearChat();
-  s = next;
-}
-function expandChat(expanded) {
-  $("#chatBody").hidden = !expanded;
-  $("#chatToggle").textContent = expanded ? "收起" : "展开";
-  $("#chatToggle").setAttribute("aria-expanded", String(expanded));
-  $("#chatLog").scrollTop = $("#chatLog").scrollHeight;
-}
-function clearChat() {
-  chatSession.id = "";
-  chatSession.turns = [];
-  chatSession.pending = null;
-  $("#chat").hidden = true;
-  $("#chatLog").replaceChildren();
-  $("#chatState").textContent = "";
-  $("#chatSend").disabled = false;
-  taskInput.readOnly = false;
-}
-$("#chatClear").onclick = () => {
-  taskInput.value = "";
-  clearChat();
-  taskInput.focus();
-  notify("已清空对话，再次发送前会重新确认");
-};
-$("#chatToggle").onclick = () => expandChat($("#chatBody").hidden);
-function chatLine(value, question = false) {
-  const line = document.createElement("p");
-  line.textContent = value;
-  if (question) line.className = "question";
-  $("#chatLog").append(line);
-}
-function drawChat(message = "", error = false) {
-  const label = s.loop.chat.model;
-  $("#chat").hidden = false;
-  $("#chatModel").textContent = "ZZ-Agent · " + label;
-  $("#chatModel").title = label;
-  $("#chatLog").replaceChildren();
-  for (const turn of chatSession.turns) {
-    chatLine(turn.question, true);
-    chatLine(turn.answer);
-  }
-  if (chatSession.pending) chatLine(chatSession.pending.question, true);
-  $("#chatState").className = error ? "warn" : "";
-  $("#chatState").textContent = message;
-  $("#chatSend").disabled = !!chatSession.pending;
-  taskInput.readOnly = !!chatSession.pending;
-  expandChat(true);
-}
-async function sendChat(question, connection) {
-  if (chatSession.pending) return;
-  if (connection !== s.loop?.chat?.id) return notify("连接已变化，请重新确认");
-  chatSession.id = connection;
-  const pending = { question };
-  chatSession.pending = pending;
-  taskInput.value = "";
-  drawChat("正在等待模型回复…");
-  const start = performance.now();
-  try {
-    const result = await request("chat", {
-      confirmed: true,
-      connection,
-      question,
-      history: chatSession.turns.slice(-3),
-    });
-    if (chatSession.pending !== pending) return;
-    if (result.connection !== connection) throw Error("模型已变化，请刷新后重新确认");
-    chatSession.turns.push({ question, answer: result.answer });
-    chatSession.pending = null;
-    drawChat("已回复 · " + ((performance.now() - start) / 1000).toFixed(1) + " 秒");
-  } catch (error) {
-    if (chatSession.pending !== pending) return;
-    chatSession.pending = null;
-    taskInput.value = question;
-    drawChat(error instanceof TypeError ? "本机连接中断，结果未核实。请检查工作台后手动重试。" : error.message, true);
-  }
-  if (!modal.open && (document.activeElement === document.body || document.activeElement === taskInput))
-    taskInput.focus();
-}
-function askChat(question) {
-  notify("");
-  const info = s.loop?.chat;
-  if (!info || s.demo || s.loop.disabled) {
-    const reason = s.demo
-      ? "离线演练不会发送消息。请用「启动本机.command」连接模型。"
-      : s.loop?.disabled
-        ? "此服务已禁用云端模型。"
-        : s.loop?.model
-          ? "当前服务不支持文字对话，请用新版「启动本机.command」重新打开并配置模型。"
-          : "先在设置中选择云端模型。你的问题仍保留在输入框。";
-    return show(
-      "消息尚未发送",
-      "<p>" +
-        esc(reason) +
-        "</p>" +
-        (!s.demo && !s.loop?.disabled ? btn("modelPanel", "云端模型设置", "", "primary") : ""),
-    );
-  }
-  if (chatSession.id === info.id) return sendChat(question, info.id);
-  show(
-    "发送给当前模型？",
-    `
-    <div class="loopHint"><strong>${esc(info.model)}</strong><p>${esc(info.origin)}</p></div>
-    <strong>本次发送的内容</strong><pre id="chatPreview">${esc(question)}</pre>
-    <p>确认后，本页普通提问会发送到上面的服务，每次附带最近 3 轮问答，可能产生费用。仅用于对话，不会创建任务、设置提醒或投递。</p>
-    <p class="muted">不附带个人资料、简历或岗位台账。请勿输入隐私或密钥。清空对话、刷新或更换模型后需要重新确认。</p>`,
-    "确认并发送",
-    () => {
-      if (!modal.open || chatSession.pending) return;
-      modal.close();
-      sendChat(question, info.id);
-    },
-  );
-  form.querySelector('[data-op="back"]').textContent = "仅保留草稿";
-}
-$("#composer").onsubmit = (e) => {
-  e.preventDefault();
-  const value = taskInput.value.trim();
-  if (!value || chatSession.pending || modal.open) return;
-  if (/https?:\/\//i.test(value)) {
-    const words = value.replace(/https?:\/\/\S+/gi, "");
-    if (/核查|核实|帮我看|帮我查|是否适合|跟进|匹配|适合|分析/.test(words) && !/只收藏|仅保存|只保存/.test(words))
-      return delegate(value);
-    return capture(value);
-  }
-  askChat(value);
-};
-$("#task").addEventListener("keydown", (e) => {
-  if ((e.isComposing || e.keyCode === 229) && e.key === "Enter") e.preventDefault();
-});
-$("#composer").insertAdjacentHTML("afterbegin", icon("star"));
-$("#composer button").innerHTML = icon("send");
-$("#settings").innerHTML = icon("gear") + "设置";
-function poll() {
-  if (home && !document.hidden && !modal.open && !busy) api("today", {}, true);
-}
-setInterval(poll, 30000);
-document.addEventListener("visibilitychange", poll);
-api("today");

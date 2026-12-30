@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { check, str, digest } from "./cases.ts";
+import { postingId, readPosting } from "./reader.ts";
 import { readFeed } from "./sources.ts";
 import { linkText } from "./today.ts";
 import { endpointURL, credential, cloudProvider, demoProvider, sensitive, type ModelProvider } from "./model.ts";
@@ -24,6 +25,7 @@ export type Evidence = {
 export type Runtime = {
   provider?: ModelProvider;
   sources: PublicSource[];
+  currentSources?: () => PublicSource[];
   read: (source: PublicSource, signal: AbortSignal) => Promise<string>;
   profileDays: number;
   disabled?: boolean;
@@ -103,10 +105,18 @@ export function externalIPv4(ip: string) {
     (a === 203 && b === 0 && c === 113)
   );
 }
+const resolveIPv4 = (hostname: string) => lookup(hostname, { family: 4, all: true });
 // Resolve once, connect to the checked address with the original TLS hostname. No redirects or account cookies.
-async function download(url: URL, signal: AbortSignal) {
-  const addresses = await lookup(url.hostname, { family: 4, all: true });
-  check(addresses.length && addresses.every((a) => externalIPv4(a.address)));
+export async function download(url: URL, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const addresses = await new Promise<Awaited<ReturnType<typeof resolveIPv4>>>((ok, fail) => {
+    const stop = () => fail(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    resolveIPv4(url.hostname)
+      .then(ok, fail)
+      .finally(() => signal.removeEventListener("abort", stop));
+  });
+  check(addresses.length && addresses.every((a) => externalIPv4(a.address)), "拒绝非公网地址");
   signal.throwIfAborted();
   return new Promise<string>((resolve, reject) => {
     const req = get(
@@ -116,7 +126,24 @@ async function download(url: URL, signal: AbortSignal) {
         const type = res.headers["content-type"] ?? "";
         if (res.statusCode !== 200 || !/^(application\/(ld\+)?json|text\/html)(;|$)/i.test(type)) {
           res.destroy();
-          reject(Error("读取失败"));
+          const code = res.statusCode || 0;
+          reject(
+            Error(
+              code === 401
+                ? "需要登录"
+                : code === 403
+                  ? "访问受限"
+                  : code === 429
+                    ? "访问限流"
+                    : code >= 300 && code < 400
+                      ? "拒绝重定向"
+                      : code === 404
+                        ? "页面不存在"
+                        : code === 200
+                          ? "不支持此页面格式"
+                          : "读取失败",
+            ),
+          );
           return;
         }
         const chunks: Buffer[] = [];
@@ -135,9 +162,20 @@ async function download(url: URL, signal: AbortSignal) {
     req.on("error", reject);
   });
 }
-export async function inspectListing(text: unknown) {
+export type Listing = Pick<PublicSource, "company" | "url" | "code"> & {
+  title: string;
+  jd: string;
+  city?: string;
+  employment?: string;
+  notice?: string;
+  deadline?: string;
+  closed?: boolean;
+  conflict?: string;
+};
+export async function inspectListing(text: unknown, signal = AbortSignal.timeout(15000)): Promise<Listing> {
   const url = publicURL(linkText(text));
-  const raw = await download(url, AbortSignal.timeout(15000));
+  const raw = await download(url, signal);
+  if (postingId(url)) return readPosting(url, raw, signal);
   const rows = await readFeed({ name: "公开岗位", url: url.href }, async () => new Response(raw));
   check(rows.length === 1, "请选择单个岗位的详情页");
   const { company, code, title, jd } = rows[0];
@@ -154,18 +192,27 @@ export function runtime(dir: string, demo: boolean): Runtime {
   };
   if (env.ZZ_LOOP_DISABLED === "1") return { ...empty, disabled: true };
   try {
-    const path = join(dir, "loop.json");
-    if (existsSync(path)) {
+    empty.currentSources = () => {
+      const path = join(dir, "loop.json");
+      if (!existsSync(path)) return [];
       const config = JSON.parse(readFileSync(path, "utf8"));
       check(Array.isArray(config.sources) && config.sources.length <= 100);
-      empty.sources = config.sources.map(approvedSource);
-      check(new Set(empty.sources.map((s) => s.url)).size === empty.sources.length);
-    }
+      const sources: PublicSource[] = config.sources.map(approvedSource);
+      check(new Set(sources.map((s) => s.url)).size === sources.length);
+      return sources;
+    };
+    empty.sources = empty.currentSources();
     if (env.ZZ_LOOP_API_KEY && env.ZZ_LOOP_MODEL && env.ZZ_LOOP_ENDPOINT)
       empty.provider = cloudProvider(
         endpointURL(env.ZZ_LOOP_ENDPOINT),
         env.ZZ_LOOP_MODEL,
         credential(env.ZZ_LOOP_API_KEY),
+      );
+    else if (env.DEEPSEEK_API_KEY)
+      empty.provider = cloudProvider(
+        endpointURL("https://api.deepseek.com/v1"),
+        env.DEEPSEEK_MODEL || "deepseek-flash",
+        credential(env.DEEPSEEK_API_KEY),
       );
     return empty;
   } catch {
@@ -175,32 +222,40 @@ export function runtime(dir: string, demo: boolean): Runtime {
 export function identity(s: PublicSource) {
   return digest(JSON.stringify([s.company, s.code]));
 }
+export class EvidenceChanged extends Error {}
 export async function readEvidence(
   rt: Runtime,
   source: PublicSource,
   id: Evidence["id"],
   signal: AbortSignal,
+  localOnly = false,
 ): Promise<Evidence> {
   const raw = await rt.read(source, signal);
-  const rows = await readFeed({ name: "公开岗位", url: source.url }, async () => new Response(raw));
+  const url = new URL(source.url);
+  const posting = localOnly && postingId(url) ? await readPosting(url, raw, signal) : undefined;
+  const rows = posting
+    ? [posting]
+    : await readFeed({ name: "公开岗位", url: source.url }, async () => new Response(raw));
   const matches = rows.filter(
     (p: { company: string; code: string }) => p.company === source.company && p.code === source.code,
   );
-  check(matches.length === 1);
+  if (matches.length !== 1 || (posting?.conflict && !posting.closed)) throw new EvidenceChanged();
   const p = matches[0];
-  // Fail closed when a reviewed passage is edited or missing. Never forward the rest of a page.
-  check(source.passages.every((part) => p.jd.includes(part) && !sensitive.test(part)));
+  // A verified expiry page replaces the description entirely. Only the local watch can
+  // record its explicit closure notice. For all other pages require every reviewed passage.
+  if (!posting?.closed && !source.passages.every((part) => p.jd.includes(part) && !sensitive.test(part)))
+    throw new EvidenceChanged();
   const city = /北京|beijing/i.test(p.city) ? "北京" : p.city ? "非北京" : "待核实";
-  const text = source.passages.join("\n");
+  const text = posting?.closed ? posting.notice : source.passages.join("\n");
   const explicit = text.match(/每周\s*(?:至少|不低于|不少于|要求|须|需)\s*([1-7])\s*天/);
   const days = p.days || Number(explicit?.[1] ?? 0);
-  check(!p.days || !explicit || p.days === Number(explicit[1]));
+  if (p.days && explicit && p.days !== Number(explicit[1])) throw new EvidenceChanged();
   return {
     id,
     text,
     title: p.title,
     company: p.company,
-    city,
+    city: localOnly ? p.city || "待核实" : city,
     days,
     deadline: Date.parse(p.deadline) || 0,
     closed: p.closed,
